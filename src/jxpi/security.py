@@ -76,16 +76,132 @@ SECRET_PATTERNS = (
         r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
     ),
     re.compile(
-        r"(?i)(?:[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*)[\"']?\s*[:=]\s*[\"']([^\"'\r\n]{3,})[\"']"
-    ),
-    re.compile(
-        r"(?im)^\s*[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*\s*[:=]\s*([^\s\"'#$({\[\n][^\s#\r\n]{2,})\s*$"
+        r"(?i)(?:[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*)[\"']?(?:\s*:\s*[\w.\[\]| ]{1,60})?\s*[:=]\s*[\"']([^\"'\r\n]{3,})[\"']"
     ),
     re.compile(
         r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|https?)://[^\s/:]+:([^\s/@]+)@"
     ),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 )
+# Unquoted config/env/YAML assignments are matched conservatively so ordinary code
+# (e.g. `token = args.token`, `device_token: str,`, `_SECRET_RE = re.compile(`) is preserved.
+UNQUOTED_SECRET_PATTERN = re.compile(
+    r"(?im)^[ \t]*(?:export[ \t]+)?([\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*)[ \t]*([:=])[ \t]*([^\s\"'#$({\[\n][^\s#\r\n]{2,})[ \t]*\r?$"
+)
+_NON_SECRET_KEY_SUFFIXES = (
+    "_path",
+    "_file",
+    "_dir",
+    "_url",
+    "_uri",
+    "_endpoint",
+    "_name",
+    "_names",
+    "_keys",
+    "_header",
+    "_headers",
+    "_param",
+    "_field",
+    "_fields",
+    "_column",
+    "_type",
+    "_kind",
+    "_mode",
+    "_ttl",
+    "_timeout",
+    "_seconds",
+    "_ms",
+    "_at",
+    "_count",
+    "_len",
+    "_length",
+    "_size",
+    "_prefix",
+    "_suffix",
+    "_re",
+    "_regex",
+    "_pattern",
+    "_saver",
+    "_loader",
+    "_manager",
+    "_handler",
+    "_provider",
+    "_store",
+    "_cache",
+    "_config",
+    "_env",
+    "_var",
+    "_id",
+    "_ids",
+    "_hash",
+    "_digest",
+    "_enabled",
+    "_required",
+    "_valid",
+    "_verified",
+    "_expired",
+    "_status",
+    "_state",
+)
+_CODE_VALUE_TOKENS = frozenset(
+    {
+        "none",
+        "null",
+        "nil",
+        "true",
+        "false",
+        "undefined",
+        "str",
+        "string",
+        "int",
+        "integer",
+        "float",
+        "bool",
+        "boolean",
+        "bytes",
+        "any",
+        "object",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "void",
+        "auto",
+        "self",
+        "this",
+        "cls",
+        "pass",
+        "optional",
+        "required",
+        "default",
+        "unknown",
+        "[redacted]",
+    }
+)
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$")
+_PLAIN_LOWER_IDENT_RE = re.compile(r"^[a-z_][a-z_]*$")
+
+
+def _replace_unquoted_secret(match: re.Match) -> str:
+    key, sep, value = match.group(1), match.group(2), match.group(3)
+    lower_key = key.lower()
+    if lower_key.startswith(("self.", "this.", "cls.")):
+        return match.group(0)
+    last_segment = lower_key.rsplit(".", 1)[-1]
+    if last_segment.endswith(_NON_SECRET_KEY_SUFFIXES):
+        return match.group(0)
+    if any(ch in value for ch in "()[]{}\"',;|<>"):
+        return match.group(0)
+    if value.lower() in _CODE_VALUE_TOKENS:
+        return match.group(0)
+    if _DOTTED_IDENT_RE.match(value):
+        return match.group(0)
+    if sep == "=" and not key.isupper() and _PLAIN_LOWER_IDENT_RE.match(value):
+        return match.group(0)
+    start, end = match.span(3)
+    return (
+        match.group()[: start - match.start()] + "[REDACTED]" + match.group()[end - match.start() :]
+    )
 
 
 def redact(text: str) -> str:
@@ -102,7 +218,17 @@ def redact(text: str) -> str:
             return "[REDACTED]" + "\n" * match.group().count("\n")
 
         text = pattern.sub(replace, text)
-    return text
+    return UNQUOTED_SECRET_PATTERN.sub(_replace_unquoted_secret, text)
+
+
+def decode_source(data: bytes) -> str:
+    """Decode UTF-8 (with optional BOM) or UTF-16 BOM text files safely."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) and not data.startswith(b"\xff\xfe\x00\x00"):
+        text = data.decode("utf-16")
+        if "\x00" in text:
+            raise SafetyError("Binary files are not indexed")
+        return text
+    return data.decode("utf-8-sig")
 
 
 def has_secret(text: str) -> bool:
@@ -202,5 +328,11 @@ def read_source(
         raise SafetyError("File changed during bounded read; retry reconciliation")
     source_path(root, relative, extra)
     if b"\0" in data:
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")) and not data.startswith(b"\xff\xfe\x00\x00"):
+            try:
+                if "\x00" not in data.decode("utf-16"):
+                    return data, after
+            except UnicodeError:
+                pass
         raise SafetyError("Binary files are not indexed")
     return data, after

@@ -58,7 +58,7 @@ def parser_revision(language: str) -> str:
         pack = importlib.metadata.version("tree-sitter-language-pack")
     except importlib.metadata.PackageNotFoundError:
         pack = "absent"
-    return f"jxpi-1;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
+    return f"jxpi-2;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
 
 
 def _name(node: ast.AST) -> str:
@@ -336,9 +336,17 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
         result.errors.append("Tree-sitter not installed; heuristic extraction only")
         return False
     try:
-        parser = get_parser(
-            {"csharp": "c_sharp", "powershell": "powershell"}.get(language, language)
-        )
+        candidates = {"csharp": ("csharp", "c_sharp")}.get(language, (language,))
+        parser = None
+        last_error: Exception | None = None
+        for grammar in candidates:
+            try:
+                parser = get_parser(grammar)
+                break
+            except (LookupError, ValueError) as exc:
+                last_error = exc
+        if parser is None:
+            raise last_error or LookupError(language)
         data = text.encode("utf-8")
         root = parser.parse(data).root_node
         result.parser = "tree-sitter"

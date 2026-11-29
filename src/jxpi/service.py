@@ -9,7 +9,7 @@ from .architecture import Architecture
 from .audit import configure_logging
 from .config import Settings
 from .db import Database
-from .embeddings import Embeddings
+from .embeddings import Embeddings, tokens
 from .graph import Graph
 from .memory import Memory
 from .registry import Registry
@@ -132,14 +132,17 @@ class Service:
             f"SELECT t.*,f.path source_path,f.content_hash FROM {table} t JOIN files f ON f.id=t.file_id WHERE f.repository_id=? ORDER BY t.id LIMIT ? OFFSET ?",
             (repo["id"], limit, offset),
         )
+        revision_ok = self.retrieval.revision_matches(repo)
+        fresh_cache: dict[str, bool] = {}
         for row in rows:
-            row["freshness"] = (
-                "fresh"
-                if self.retrieval.freshness(repo["id"], row["source_path"])["fresh"]
-                else "stale"
-            )
+            source_path = row["source_path"]
+            if source_path not in fresh_cache:
+                fresh_cache[source_path] = self.retrieval.file_fresh(
+                    repo, source_path, row["content_hash"], revision_ok=revision_ok
+                )
+            row["freshness"] = "fresh" if fresh_cache[source_path] else "stale"
             row["source_reference"] = (
-                str(Path(repo["root"]) / row["source_path"]) + ":" + str(row.get("line", 1))
+                str(Path(repo["root"]) / source_path) + ":" + str(row.get("line", 1))
             )
             if table == "database_tables":
                 row["columns"] = self.db.rows(
@@ -153,17 +156,55 @@ class Service:
         if not 1000 <= maximum <= 100000:
             raise ValueError("Context budget must be 1000–100000 characters")
         architecture = Architecture(self.db).get(repo["id"])
-        terms = task.split()[:8]
+        stop_words = {
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "into",
+            "that",
+            "this",
+            "have",
+            "when",
+            "where",
+            "what",
+            "which",
+            "fix",
+            "add",
+            "update",
+            "change",
+            "check",
+            "make",
+            "use",
+            "get",
+            "set",
+            "new",
+            "all",
+            "not",
+        }
+        raw_terms = list(dict.fromkeys(tokens(task)))
+        meaningful = [t for t in raw_terms if len(t) >= 3 and t not in stop_words]
+        terms = (meaningful or raw_terms or task.split())[:8]
         investigations = []
         decisions = []
+        symbol_hits = []
+        seen_symbols: set[int] = set()
         for term in terms:
             investigations.extend(self.memory.search("investigations", term, repo["id"], limit=2))
             decisions.extend(
                 self.memory.search("architecture_decisions", term, repo["id"], limit=2)
             )
+            if len(symbol_hits) < 5:
+                for hit in self.retrieval.symbols(term, repo["id"], limit=5):
+                    if hit["id"] not in seen_symbols:
+                        seen_symbols.add(hit["id"])
+                        symbol_hits.append(hit)
+                        if len(symbol_hits) >= 5:
+                            break
         candidates = {
             "files": self.retrieval.search(task, repo["id"], limit=5),
-            "symbols": self.retrieval.symbols(terms[0], repo["id"], limit=5) if terms else [],
+            "symbols": symbol_hits,
             "architecture": [
                 {"topic": topic, **claim}
                 for topic, claims in architecture["topics"].items()

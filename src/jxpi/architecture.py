@@ -43,20 +43,27 @@ class Architecture:
         repo = self.registry.get(repository)
         topics = {name: [] for name in TOPICS}
         verifier = Retrieval(self.db)
-        freshness = {}
+        revision_ok = verifier.revision_matches(repo)
+        files = self.db.rows(
+            "SELECT path,language,parse_status,content_hash FROM files WHERE repository_id=? ORDER BY path",
+            (repo["id"],),
+        )
+        hash_by_path = {f["path"]: f["content_hash"] for f in files}
+        freshness: dict[str, bool] = {}
 
         def evidence(path, line=1):
+            expected = hash_by_path.get(path)
             if path not in freshness:
-                freshness[path] = verifier.freshness(repo["id"], path)["fresh"]
-            hashes = self.db.rows(
-                "SELECT content_hash FROM files WHERE repository_id=? AND path=?",
-                (repo["id"], path),
-            )
+                freshness[path] = (
+                    verifier.file_fresh(repo, path, expected, revision_ok=revision_ok)
+                    if expected is not None
+                    else False
+                )
             return {
                 "path": path,
                 "line": line,
                 "source_reference": str(Path(repo["root"]) / path) + ":" + str(line),
-                "content_hash": hashes[0]["content_hash"] if hashes else None,
+                "content_hash": expected,
                 "fresh": freshness[path],
             }
 
@@ -71,10 +78,6 @@ class Architecture:
                 }
             )
 
-        files = self.db.rows(
-            "SELECT path,language,parse_status FROM files WHERE repository_id=? ORDER BY path",
-            (repo["id"],),
-        )
         metadata = json.loads(repo["metadata"])
         for file in files[:500]:
             path = file["path"]
@@ -225,30 +228,34 @@ class Architecture:
                     confidence=0.8,
                 )
         discrepancies = []
-        for doc in self.db.rows(
+        docs = self.db.rows(
             "SELECT d.body,f.path FROM knowledge_documents d JOIN files f ON f.id=d.file_id WHERE d.repository_id=? AND d.kind='documentation' LIMIT 50",
             (repo["id"],),
-        ):
+        )
+        if docs:
             imports = self.db.rows(
                 "SELECT i.module FROM imports i JOIN files f ON f.id=i.file_id WHERE f.repository_id=?",
                 (repo["id"],),
             )
             modules = " ".join(r["module"].lower() for r in imports)
-            for framework in ("django", "fastapi", "flask", "express", "react"):
-                if (
-                    framework in doc["body"].lower()
-                    and framework not in modules
-                    and framework not in " ".join(frameworks).lower()
-                ):
-                    discrepancies.append(
-                        {
-                            "claim": f"Documentation mentions {framework}; no indexed import or root manifest corroborates it",
-                            "certainty": "inference",
-                            "confidence": 0.5,
-                            "evidence": [evidence(doc["path"])],
-                            "limitation": "Could be an example, unsupported parser, nested manifest or omitted file",
-                        }
-                    )
+            framework_names = " ".join(frameworks).lower()
+            for doc in docs:
+                body_lower = doc["body"].lower()
+                for framework in ("django", "fastapi", "flask", "express", "react"):
+                    if (
+                        framework in body_lower
+                        and framework not in modules
+                        and framework not in framework_names
+                    ):
+                        discrepancies.append(
+                            {
+                                "claim": f"Documentation mentions {framework}; no indexed import or root manifest corroborates it",
+                                "certainty": "inference",
+                                "confidence": 0.5,
+                                "evidence": [evidence(doc["path"])],
+                                "limitation": "Could be an example, unsupported parser, nested manifest or omitted file",
+                            }
+                        )
         for topic, claims in topics.items():
             if not claims:
                 claims.append(

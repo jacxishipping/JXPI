@@ -13,7 +13,7 @@ from .db import Database, now
 from .locking import writer_lock
 from .parsers import Parsed, parse, parser_revision
 from .registry import Registry, git_state, language, project_metadata
-from .security import SafetyError, digest, excluded, is_link, read_source, redact
+from .security import SafetyError, decode_source, digest, excluded, is_link, read_source, redact
 
 
 def walk_files(root: Path, extra: list[str]):
@@ -49,34 +49,76 @@ def _json(value) -> str:
     return redact(json.dumps(value, ensure_ascii=False))
 
 
+def _redact_value(value):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    return value
+
+
+def _redact_parsed(parsed: Parsed) -> Parsed:
+    """Redact extracted metadata after AST/syntax parsing so redaction never breaks syntax."""
+    parsed.errors = [_redact_value(e) for e in parsed.errors]
+    for attr in (
+        "symbols",
+        "imports",
+        "exports",
+        "calls",
+        "inheritance",
+        "endpoints",
+        "models",
+        "tables",
+        "configurations",
+        "dependencies",
+    ):
+        setattr(parsed, attr, [_redact_value(item) for item in getattr(parsed, attr)])
+    return parsed
+
+
 class Indexer:
     def __init__(self, db: Database):
         self.db = db
         self.settings = db.settings
         self.registry = Registry(db)
 
-    def _read(self, root: Path, path: str, force: bool):
+    def _read(
+        self,
+        root: Path,
+        path: str,
+        force: bool,
+        existing: dict[str, tuple[str, str]] | None = None,
+    ):
         try:
             data, stat = read_source(
                 root, path, self.settings.max_file_size, self.settings.exclusions
             )
             content_hash = digest(data)
-            old = self.db.rows(
-                "SELECT f.* FROM files f JOIN repositories r ON r.id=f.repository_id WHERE r.root=? AND f.path=?",
-                (str(root), path),
-            )
+            lang = language(Path(path))
             # Parser revisions are part of the incremental cache key.
-            revision = parser_revision(language(Path(path)))
-            if (
-                old
-                and old[0]["content_hash"] == content_hash
-                and old[0]["parser_version"] == revision
-                and not force
-            ):
-                return path, "unchanged", (stat.st_size, stat.st_mtime_ns), None
-            text = redact(data.decode("utf-8-sig"))
-            parsed = parse(Path(path), text, language(Path(path)))
+            revision = parser_revision(lang)
+            if existing is not None:
+                cached = existing.get(path)
+                if cached and cached == (content_hash, revision) and not force:
+                    return path, "unchanged", (stat.st_size, stat.st_mtime_ns), None
+            else:
+                old = self.db.rows(
+                    "SELECT f.content_hash,f.parser_version FROM files f JOIN repositories r ON r.id=f.repository_id WHERE r.root=? AND f.path=?",
+                    (str(root), path),
+                )
+                if (
+                    old
+                    and old[0]["content_hash"] == content_hash
+                    and old[0]["parser_version"] == revision
+                    and not force
+                ):
+                    return path, "unchanged", (stat.st_size, stat.st_mtime_ns), None
+            raw_text = decode_source(data)
+            parsed = _redact_parsed(parse(Path(path), raw_text, lang))
             parsed.version = revision
+            text = redact(raw_text)
             return path, "changed", (content_hash, stat.st_size, stat.st_mtime_ns, text), parsed
         except (OSError, ValueError, UnicodeError) as exc:
             return (
@@ -207,7 +249,7 @@ class Indexer:
                 _insert(conn, "interfaces", dict(symbol_id=sid, name=item["name"]))
             if (
                 item["name"].startswith("test_")
-                or "test" in Path(path).parts
+                or any(part.lower() in {"test", "tests", "__tests__"} for part in Path(path).parts)
                 or Path(path).name.startswith("test_")
             ):
                 _insert(
@@ -368,21 +410,35 @@ class Indexer:
             )
 
     def _resolve_graph(self, conn, repo_id: int) -> None:
+        import posixpath
+
         conn.execute(
             "DELETE FROM architecture_relationships WHERE repository_id=? AND kind IN ('CALLS','INHERITS','IMPLEMENTS','IMPORTS')",
             (repo_id,),
         )
+        file_paths = {
+            row["path"]
+            for row in conn.execute("SELECT path FROM files WHERE repository_id=?", (repo_id,))
+        }
+        file_symbols: dict[int, set[str]] = {}
+        path_symbols: dict[str, set[str]] = {}
         for row in conn.execute(
-            "SELECT i.*,f.path FROM imports i JOIN files f ON f.id=i.file_id WHERE f.repository_id=?",
+            "SELECT s.file_id,f.path,s.qualified_name FROM symbols s JOIN files f ON f.id=s.file_id WHERE f.repository_id=?",
             (repo_id,),
         ):
+            file_symbols.setdefault(row["file_id"], set()).add(row["qualified_name"])
+            path_symbols.setdefault(row["path"], set()).add(row["qualified_name"])
+        file_imports: dict[int, list[dict]] = {}
+        all_imports = conn.execute(
+            "SELECT i.*,f.path FROM imports i JOIN files f ON f.id=i.file_id WHERE f.repository_id=?",
+            (repo_id,),
+        ).fetchall()
+        for row in all_imports:
+            file_imports.setdefault(row["file_id"], []).append(dict(row))
             module = row["module"]
             if module.startswith("."):
                 if module.startswith("./") or module.startswith("../"):
-                    base = (Path(row["path"]).parent / module).as_posix()
-                    import posixpath
-
-                    base = posixpath.normpath(base)
+                    base = posixpath.normpath((Path(row["path"]).parent / module).as_posix())
                 else:
                     levels = len(module) - len(module.lstrip("."))
                     parent = Path(row["path"]).parent
@@ -396,12 +452,10 @@ class Indexer:
                 for ext in (".py", "/__init__.py", ".ts", ".tsx", ".js", "/index.ts", "/index.js")
             ]
             candidates.extend("src/" + value for value in list(candidates))
-            placeholders = ",".join("?" for _ in candidates)
-            found = conn.execute(
-                f"SELECT path FROM files WHERE repository_id=? AND path IN ({placeholders})",
-                (repo_id, *candidates),
-            ).fetchall()
-            target = found[0]["path"] if len(found) == 1 else "module:" + module
+            found = [
+                candidate for candidate in dict.fromkeys(candidates) if candidate in file_paths
+            ]
+            target = found[0] if len(found) == 1 else "module:" + module
             conn.execute(
                 "INSERT OR IGNORE INTO architecture_relationships(repository_id,file_id,source,target,kind,line,confidence) VALUES(?,?,?,?,?,?,?)",
                 (
@@ -420,8 +474,13 @@ class Indexer:
         )
         for row in rows:
             # Exact local and imported names only. Never infer dynamic receiver types.
-            target, confidence = self._resolve(
-                conn, repo_id, row["file_id"], row["path"], row["callee"]
+            target, confidence = self._resolve_cached(
+                row["file_id"],
+                row["path"],
+                row["callee"],
+                file_symbols,
+                path_symbols,
+                file_imports,
             )
             source = row["path"] + "::" + row["caller"]
             conn.execute(
@@ -447,8 +506,13 @@ class Indexer:
             "SELECT i.*,f.path FROM inheritance i JOIN files f ON f.id=i.file_id WHERE f.repository_id=?",
             (repo_id,),
         ):
-            target, confidence = self._resolve(
-                conn, repo_id, row["file_id"], row["path"], row["parent"]
+            target, confidence = self._resolve_cached(
+                row["file_id"],
+                row["path"],
+                row["parent"],
+                file_symbols,
+                path_symbols,
+                file_imports,
             )
             conn.execute(
                 "INSERT OR IGNORE INTO architecture_relationships(repository_id,file_id,source,target,kind,line,confidence) VALUES(?,?,?,?,?,?,?)",
@@ -463,17 +527,19 @@ class Indexer:
                 ),
             )
 
-    def _resolve(
-        self, conn, repository_id: int, file_id: int, path: str, name: str
+    def _resolve_cached(
+        self,
+        file_id: int,
+        path: str,
+        name: str,
+        file_symbols: dict[int, set[str]],
+        path_symbols: dict[str, set[str]],
+        file_imports: dict[int, list[dict]],
     ) -> tuple[str, float]:
-        local = conn.execute(
-            "SELECT qualified_name FROM symbols WHERE file_id=? AND qualified_name=?",
-            (file_id, name),
-        ).fetchall()
-        if len(local) == 1:
-            return path + "::" + local[0][0], 0.95
+        if name in file_symbols.get(file_id, ()):
+            return path + "::" + name, 0.95
         first, *rest = name.split(".")
-        for item in conn.execute("SELECT * FROM imports WHERE file_id=?", (file_id,)):
+        for item in file_imports.get(file_id, ()):
             bound = item["alias"] or item["name"] or item["module"].split(".")[0]
             if first != bound:
                 continue
@@ -493,12 +559,13 @@ class Indexer:
                 "src/" + module_path + ".py",
                 "src/" + module_path + "/__init__.py",
             )
-            matches = conn.execute(
-                "SELECT f.path,s.qualified_name FROM symbols s JOIN files f ON f.id=s.file_id WHERE f.repository_id=? AND f.path IN (?,?,?,?) AND s.qualified_name=?",
-                (repository_id, *candidates, qualified),
-            ).fetchall()
+            matches = [
+                candidate
+                for candidate in dict.fromkeys(candidates)
+                if qualified in path_symbols.get(candidate, ())
+            ]
             if len(matches) == 1:
-                return matches[0][0] + "::" + matches[0][1], 0.9
+                return matches[0] + "::" + qualified, 0.9
         return "unresolved:" + name, 0.35
 
     def scan(self, repository: str | int, force: bool = False, embeddings: bool = True) -> dict:
@@ -519,12 +586,20 @@ class Indexer:
                     "index_jobs",
                     dict(repository_id=repo["id"], status="running", started_at=now()),
                 )
-            changed = unchanged = errors = deleted = 0
+                existing = {
+                    row["path"]: (row["content_hash"], row["parser_version"])
+                    for row in conn.execute(
+                        "SELECT path,content_hash,parser_version FROM files WHERE repository_id=?",
+                        (repo["id"],),
+                    )
+                }
+            changed = unchanged = errors = deleted = invalidated = 0
+            created_hashes: dict[str, list[str]] = {}
             try:
                 paths = iter(walk_files(root, self.settings.exclusions))
                 with ThreadPoolExecutor(max_workers=self.settings.workers) as pool:
                     while batch := list(itertools.islice(paths, self.settings.workers * 4)):
-                        results = pool.map(lambda p: self._read(root, p, force), batch)
+                        results = pool.map(lambda p: self._read(root, p, force, existing), batch)
                         with self.db.connect() as conn:
                             for path, status, values, parsed in results:
                                 if status == "unchanged":
@@ -534,9 +609,12 @@ class Indexer:
                                     )
                                     unchanged += 1
                                 elif status == "changed":
+                                    was_new = path not in existing
                                     self._store(
                                         conn, repo, job, path, values, parsed, state["revision"]
                                     )
+                                    if was_new:
+                                        created_hashes.setdefault(values[0], []).append(path)
                                     changed += 1
                                     if parsed.status in {"failed", "partial", "unsupported"}:
                                         if parsed.status == "failed":
@@ -555,10 +633,12 @@ class Indexer:
                                 else:
                                     errors += 1
                                     # Inaccessible/now-binary/oversized files invalidate old source data.
-                                    conn.execute(
+                                    removed = conn.execute(
                                         "DELETE FROM files WHERE repository_id=? AND path=?",
                                         (repo["id"], path),
                                     )
+                                    if removed.rowcount > 0:
+                                        invalidated += 1
                                     _insert(
                                         conn,
                                         "index_errors",
@@ -573,10 +653,7 @@ class Indexer:
                         "SELECT path,content_hash FROM files WHERE repository_id=? AND (seen_job IS NULL OR seen_job<>?)",
                         (repo["id"], job),
                     ).fetchall():
-                        renamed = conn.execute(
-                            "SELECT DISTINCT f.path FROM files f JOIN git_file_changes c ON c.repository_id=f.repository_id AND c.path=f.path AND c.kind='created' WHERE f.repository_id=? AND f.content_hash=? AND f.seen_job=? LIMIT 2",
-                            (repo["id"], row["content_hash"], job),
-                        ).fetchall()
+                        renamed = created_hashes.get(row["content_hash"], [])
                         if len(renamed) == 1:
                             _insert(
                                 conn,
@@ -584,7 +661,7 @@ class Indexer:
                                 dict(
                                     repository_id=repo["id"],
                                     revision=state["revision"],
-                                    path=renamed[0]["path"],
+                                    path=renamed[0],
                                     kind="renamed_by_identical_hash",
                                     previous_path=row["path"],
                                     observed_at=now(),
@@ -628,7 +705,7 @@ class Indexer:
                             "INSERT INTO frameworks(repository_id,name,evidence) VALUES(?,?,?)",
                             (repo["id"], name, evidence),
                         )
-                    if changed or deleted or errors or state["revision"] != repo["revision"]:
+                    if changed or deleted or invalidated or state["revision"] != repo["revision"]:
                         self._resolve_graph(conn, repo["id"])
                         conn.execute(
                             "DELETE FROM architecture_components WHERE repository_id=?",

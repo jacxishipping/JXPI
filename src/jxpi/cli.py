@@ -281,9 +281,21 @@ def typer_main() -> None:
     app.add_typer(codex, name="codex")
     state = {"home": None}
 
+    def _version_callback(value: bool) -> None:
+        if value:
+            print("jxpi 0.1.0")
+            raise typer.Exit()
+
     @app.callback()
     def root(
         home: Optional[Path] = typer.Option(None, help="External intelligence storage directory"),
+        version: bool = typer.Option(
+            False,
+            "--version",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show JXPI version and exit",
+        ),
     ):
         state["home"] = home
 

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .db import Database, now
 from .registry import Registry
-from .security import digest, read_source, redact
+from .security import decode_source, digest, read_source, redact
 
 
 class Evidence(BaseModel):
@@ -89,7 +89,7 @@ class Memory:
                 self.db.settings.max_file_size,
                 self.db.settings.exclusions,
             )
-            if evidence.line > len(data.decode("utf-8-sig").splitlines()):
+            if evidence.line > len(decode_source(data).splitlines()):
                 raise ValueError("Evidence line is beyond the current source file")
             current = digest(data)
             if evidence.content_hash and evidence.content_hash != current:

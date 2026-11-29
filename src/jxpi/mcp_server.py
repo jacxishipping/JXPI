@@ -125,8 +125,9 @@ def tool_definitions(service: Service) -> dict:
         return service.retrieval.symbols(a.query, a.repository, a.limit, a.offset)
 
     def one_symbol(a, classes=False):
-        rows = service.retrieval.symbols(a.symbol, a.repository, a.limit, a.offset)
-        return [r for r in rows if not classes or r["kind"] == "class"]
+        return service.retrieval.symbols(
+            a.symbol, a.repository, a.limit, a.offset, kind="class" if classes else None
+        )
 
     def traversal(a, direction=None, kinds=None):
         return service.graph.traverse(
@@ -146,20 +147,16 @@ def tool_definitions(service: Service) -> dict:
         return {"component": a.component, "claims": report["topics"][a.component]}
 
     def implementations(a):
-        repos = (
-            [service.registry.get(a.repository)]
-            if a.repository is not None
-            else service.registry.list()
-        )
-        rows = []
-        for repo in repos:
-            found = db.rows(
-                "SELECT i.*,f.path,r.name repository,r.id repository_id FROM inheritance i JOIN files f ON f.id=i.file_id JOIN repositories r ON r.id=f.repository_id WHERE r.id=? AND (i.parent=? OR i.parent LIKE ?) ORDER BY i.id LIMIT ? OFFSET ?",
-                (repo["id"], a.query, "%." + a.query, a.limit, a.offset),
-            )
-            rows.extend(found)
+        sql = "SELECT i.*,f.path,r.name repository,r.id repository_id FROM inheritance i JOIN files f ON f.id=i.file_id JOIN repositories r ON r.id=f.repository_id WHERE (i.parent=? OR i.parent LIKE ?)"
+        args: list = [a.query, "%." + a.query]
+        if a.repository is not None:
+            sql += " AND r.id=?"
+            args.append(service.registry.get(a.repository)["id"])
+        sql += " ORDER BY r.id,i.id LIMIT ? OFFSET ?"
+        args.extend([a.limit, a.offset])
+        rows = db.rows(sql, tuple(args))
         return {
-            "candidates": rows[: a.limit],
+            "candidates": rows,
             "limitation": "Inheritance candidates; interface implementation semantics are not proven",
         }
 

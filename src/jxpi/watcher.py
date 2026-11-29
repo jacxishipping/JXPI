@@ -41,21 +41,28 @@ def watch(db: Database, *, stop: threading.Event | None = None, poll_only: bool 
                 if event.event_type in {"opened", "closed_no_write"}:
                     return
                 root = Path(self.repo["root"])
-                path = Path(event.src_path)
-                try:
-                    relative = path.relative_to(root)
-                except ValueError:
-                    return
-                git_event = relative.as_posix() in {
-                    ".git/HEAD",
-                    ".git/index",
-                    ".git/packed-refs",
-                } or relative.as_posix().startswith(".git/refs/")
-                if not git_event and (
-                    excluded(relative, db.settings.exclusions)
-                    or not event.is_directory
-                    and language(relative) == "unknown"
-                ):
+                event_paths = [event.src_path]
+                dest = getattr(event, "dest_path", None)
+                if dest:
+                    event_paths.append(dest)
+                matched = False
+                for raw_path in event_paths:
+                    try:
+                        relative = Path(raw_path).relative_to(root)
+                    except ValueError:
+                        continue
+                    git_event = relative.as_posix() in {
+                        ".git/HEAD",
+                        ".git/index",
+                        ".git/packed-refs",
+                    } or relative.as_posix().startswith(".git/refs/")
+                    if git_event or (
+                        not excluded(relative, db.settings.exclusions)
+                        and (event.is_directory or language(relative) != "unknown")
+                    ):
+                        matched = True
+                        break
+                if not matched:
                     return
                 with mutex:
                     pending[self.repo["id"]] = time.monotonic()

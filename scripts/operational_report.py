@@ -22,15 +22,25 @@ def main() -> None:
     args = parser.parse_args()
     service = Service(Settings.load(args.home))
     status = service.status()
+    health = doctor(service.db)
+    live_codex = verify(service.db.settings)
+    pending = []
+    if not live_codex["ok"]:
+        pending.append("User-level Codex skill/MCP/global-instructions installation is incomplete")
+    missing_deps = [name for name, present in health["dependencies"].items() if not present]
+    if missing_deps:
+        pending.append("Optional local dependencies not installed: " + ", ".join(missing_deps))
+    if service.db.settings.embedding_backend == "lsa":
+        pending.append("Local LSA semantic backend active; pretrained neural model not configured")
     report = {
         "version": "0.1.0",
         "python": sys.version,
         "platform": platform.platform(),
         "source_location": str(Path(__file__).resolve().parents[1]),
         "status": status,
-        "health": doctor(service.db),
+        "health": health,
         "security": security_check(service.db),
-        "live_codex_installation": verify(service.db.settings),
+        "live_codex_installation": live_codex,
         "staged_codex_installation": verify(service.db.settings, args.staged_user_home)
         if args.staged_user_home
         else None,
@@ -41,12 +51,7 @@ def main() -> None:
             "startup": "on demand; no daemon or listener installed",
             "verification": "Real SDK initialize/list/call protocol integration test exercises all 39 tools",
         },
-        "pending": [
-            "Production LocalAppData storage and user-level skill/MCP installation blocked by session permissions",
-            "Optional Typer, Watchdog, Tree-sitter and pretrained neural dependencies unavailable; outbound package network refused",
-            "Pretrained model download not authorized; real local LSA is operational",
-            "Windows token prevents symlink fixture creation; Unix execution and full language coverage remain unverified",
-        ],
+        "pending": pending,
     }
     exports = service.db.settings.storage_dir / "exports"
     (exports / "operational-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

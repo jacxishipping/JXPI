@@ -93,11 +93,14 @@ class Graph:
             if not frontier or truncated:
                 break
         verifier = Retrieval(self.db)
-        freshness = {}
+        revision_ok = verifier.revision_matches(repo)
+        freshness: dict[str, bool] = {}
         for edge in edges.values():
             path = edge.get("path")
             if path and path not in freshness:
-                freshness[path] = verifier.freshness(repo["id"], path)["fresh"]
+                freshness[path] = verifier.file_fresh(
+                    repo, path, edge.get("content_hash"), revision_ok=revision_ok
+                )
             edge["freshness"] = "fresh" if freshness.get(path, False) else "stale"
         return {
             "repository": repo["name"],

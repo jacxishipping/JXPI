@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from .db import Database
 from .embeddings import Embeddings, tokens
 from .registry import Registry, git_state
-from .security import digest, read_source, redact
+from .security import decode_source, digest, read_source, redact
 
 
 class SearchHit(BaseModel):
@@ -34,6 +34,45 @@ class Retrieval:
         self.db = db
         self.registry = Registry(db)
         self.embeddings = Embeddings(db)
+
+    def revision_matches(self, repo: dict) -> bool:
+        state = git_state(Path(repo["root"]))
+        return (
+            state["revision"] == repo["revision"]
+            and state["branch"] == repo["branch"]
+            and bool(repo["last_scan"])
+        )
+
+    def file_fresh(
+        self,
+        repo: dict,
+        path: str,
+        expected_hash: str | None = None,
+        *,
+        revision_ok: bool | None = None,
+    ) -> bool:
+        if revision_ok is None:
+            revision_ok = self.revision_matches(repo)
+        if not revision_ok:
+            return False
+        if expected_hash is None:
+            rows = self.db.rows(
+                "SELECT content_hash FROM files WHERE repository_id=? AND path=?",
+                (repo["id"], path),
+            )
+            if not rows:
+                return False
+            expected_hash = rows[0]["content_hash"]
+        try:
+            data, _ = read_source(
+                Path(repo["root"]),
+                path,
+                self.db.settings.max_file_size,
+                self.db.settings.exclusions,
+            )
+            return digest(data) == expected_hash
+        except (OSError, ValueError):
+            return False
 
     def freshness(self, repository: str | int, path: str | None = None) -> dict:
         repo = self.registry.get(repository)
@@ -87,7 +126,14 @@ class Retrieval:
             "current_revision": state["revision"],
         }
 
-    def _hit(self, row: dict, score: float, allow_stale: bool, cache: dict) -> SearchHit | None:
+    def _hit(
+        self,
+        row: dict,
+        score: float,
+        allow_stale: bool,
+        cache: dict,
+        conn=None,
+    ) -> SearchHit | None:
         key = (row["repository_id"], row["path"])
         if key not in cache:
             try:
@@ -97,7 +143,7 @@ class Retrieval:
                     self.db.settings.max_file_size,
                     self.db.settings.exclusions,
                 )
-                cache[key] = (digest(data) == row["content_hash"], redact(data.decode("utf-8-sig")))
+                cache[key] = (digest(data) == row["content_hash"], redact(decode_source(data)))
             except (OSError, ValueError, UnicodeError):
                 cache[key] = (False, None)
             while len(cache) > 8:
@@ -110,15 +156,18 @@ class Retrieval:
         # Never surface stale indexed text. Stale opt-in returns current lines with a warning.
         lines = current.splitlines()
         start, end = row["start_line"], min(row["end_line"], len(lines))
-        symbols = self.db.rows(
-            "SELECT qualified_name FROM symbols WHERE file_id=? AND start_line<=? AND end_line>=? ORDER BY end_line-start_line LIMIT 1",
-            (row["file_id"], start, start),
-        )
+        symbol_sql = "SELECT qualified_name FROM symbols WHERE file_id=? AND start_line<=? AND end_line>=? ORDER BY end_line-start_line LIMIT 1"
+        if conn is not None:
+            sym_row = conn.execute(symbol_sql, (row["file_id"], start, start)).fetchone()
+            symbol_name = sym_row["qualified_name"] if sym_row else None
+        else:
+            symbols = self.db.rows(symbol_sql, (row["file_id"], start, start))
+            symbol_name = symbols[0]["qualified_name"] if symbols else None
         return SearchHit(
             repository_id=row["repository_id"],
             repository=row["repository"],
             file_path=row["path"],
-            symbol=symbols[0]["qualified_name"] if symbols else None,
+            symbol=symbol_name,
             start_line=start,
             end_line=max(start, end),
             source_lines="\n".join(lines[start - 1 : end])[:4000],
@@ -185,60 +234,98 @@ class Retrieval:
                 candidates[chunk] = candidates.get(chunk, 0) + max(similarity, 0) / (40 + rank)
         results = []
         cache = {}
-        for chunk, score in sorted(candidates.items(), key=lambda p: p[1], reverse=True):
-            rows = self.db.rows(
-                "SELECT c.id,c.body,c.start_line,c.end_line,d.repository_id,d.file_id,d.kind,f.path,f.language,f.content_hash,f.confidence,f.parse_status,r.name repository,r.root FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id JOIN files f ON f.id=d.file_id JOIN repositories r ON r.id=d.repository_id WHERE c.id=?",
-                (chunk,),
-            )
-            if not rows:
-                continue
-            row = rows[0]
-            if (
-                language
-                and row["language"] != language
-                or path
-                and path not in row["path"]
-                or documentation
-                and row["kind"] != "documentation"
-            ):
-                continue
-            if framework and not self.db.rows(
-                "SELECT 1 FROM frameworks WHERE repository_id=? AND name=?",
-                (row["repository_id"], framework),
-            ):
-                continue
-            if query.casefold() in row["body"].casefold():
-                score *= 1.4
-            hit = self._hit(row, score, allow_stale, cache)
-            if hit:
-                results.append(hit.model_dump())
+        ordered = sorted(candidates.items(), key=lambda p: p[1], reverse=True)
+        if ordered:
+            with self.db.connect() as conn:
+                framework_repos = (
+                    {
+                        r["repository_id"]
+                        for r in conn.execute(
+                            "SELECT repository_id FROM frameworks WHERE name=?", (framework,)
+                        )
+                    }
+                    if framework
+                    else None
+                )
+                chunk_rows: dict[int, dict] = {}
+                chunk_ids = [chunk for chunk, _ in ordered]
+                for i in range(0, len(chunk_ids), 500):
+                    batch = chunk_ids[i : i + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    for row in conn.execute(
+                        f"SELECT c.id,c.body,c.start_line,c.end_line,d.repository_id,d.file_id,d.kind,f.path,f.language,f.content_hash,f.confidence,f.parse_status,r.name repository,r.root FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id JOIN files f ON f.id=d.file_id JOIN repositories r ON r.id=d.repository_id WHERE c.id IN ({placeholders})",
+                        tuple(batch),
+                    ):
+                        chunk_rows[row["id"]] = dict(row)
+                scored_rows: list[tuple[float, dict]] = []
+                query_cf = query.casefold()
+                for chunk, score in ordered:
+                    row = chunk_rows.get(chunk)
+                    if not row:
+                        continue
+                    if (
+                        language
+                        and row["language"] != language
+                        or path
+                        and path not in row["path"]
+                        or documentation
+                        and row["kind"] != "documentation"
+                    ):
+                        continue
+                    if framework_repos is not None and row["repository_id"] not in framework_repos:
+                        continue
+                    if query_cf in row["body"].casefold():
+                        score *= 1.4
+                    scored_rows.append((score, row))
+                scored_rows.sort(key=lambda pair: pair[0], reverse=True)
+                needed = offset + limit
+                for score, row in scored_rows:
+                    hit = self._hit(row, score, allow_stale, cache, conn=conn)
+                    if hit:
+                        results.append(hit.model_dump())
+                        if not allow_stale and len(results) >= needed:
+                            break
         results.sort(key=lambda r: r["score"], reverse=True)
         return results[offset : offset + limit]
 
     def symbols(
-        self, query: str, repository: str | int | None = None, limit: int = 20, offset: int = 0
+        self,
+        query: str,
+        repository: str | int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        kind: str | None = None,
     ) -> list[dict]:
         if not query or len(query) > 500 or not 1 <= limit <= 100 or not 0 <= offset <= 10000:
             raise ValueError("Invalid symbol query, limit or offset")
         sql = "SELECT s.*,f.path,f.content_hash,f.parse_status,r.name repository,r.root,r.id repository_id FROM symbols s JOIN files f ON f.id=s.file_id JOIN repositories r ON r.id=f.repository_id WHERE instr(lower(s.qualified_name),lower(?))>0"
-        args = [query]
+        args: list = [query]
         if repository is not None:
             sql += " AND r.id=?"
             args.append(self.registry.get(repository)["id"])
+        if kind is not None:
+            sql += " AND s.kind=?"
+            args.append(kind)
         sql += " ORDER BY (s.name=?) DESC,s.qualified_name LIMIT ? OFFSET ?"
         args.extend([query, limit, offset])
         rows = self.db.rows(sql, tuple(args))
+        file_freshness: dict[tuple[str, str, str], str] = {}
         for row in rows:
-            try:
-                data, _ = read_source(
-                    Path(row["root"]),
-                    row["path"],
-                    self.db.settings.max_file_size,
-                    self.db.settings.exclusions,
-                )
-                row["freshness"] = "fresh" if digest(data) == row["content_hash"] else "stale"
-            except (ValueError, OSError):
-                row["freshness"] = "unavailable"
+            key = (row["root"], row["path"], row["content_hash"])
+            if key not in file_freshness:
+                try:
+                    data, _ = read_source(
+                        Path(row["root"]),
+                        row["path"],
+                        self.db.settings.max_file_size,
+                        self.db.settings.exclusions,
+                    )
+                    file_freshness[key] = (
+                        "fresh" if digest(data) == row["content_hash"] else "stale"
+                    )
+                except (ValueError, OSError):
+                    file_freshness[key] = "unavailable"
+            row["freshness"] = file_freshness[key]
             row["source_reference"] = (
                 str(Path(row.pop("root")) / row["path"]) + ":" + str(row["start_line"])
             )
@@ -258,7 +345,7 @@ class Retrieval:
         data, _ = read_source(
             Path(repo["root"]), path, self.db.settings.max_file_size, self.db.settings.exclusions
         )
-        text = redact(data.decode("utf-8-sig"))
+        text = redact(decode_source(data))
         row = rows[0]
         return {
             "repository": repo["name"],
