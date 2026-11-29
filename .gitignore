@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.install-temp/
+pytest-cache-files-*/
+*.egg-info/
+dist/
+build/
+.coverage
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.npz
+*.log

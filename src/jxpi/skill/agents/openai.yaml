@@ -1,0 +1,12 @@
+interface:
+  display_name: "Project Intelligence"
+  short_description: "Local project memory with verified source evidence"
+  default_prompt: "Use $project-intelligence to investigate this change using JXPI and verify the relevant source before coding."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "jxpi"
+      description: "Local JXPI project intelligence over stdio"
+      transport: "stdio"
+policy:
+  allow_implicit_invocation: true
