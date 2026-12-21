@@ -138,3 +138,45 @@ def test_default_home_ignores_empty_and_relative_xdg(monkeypatch):
     assert default_home() == fallback
     monkeypatch.setenv("XDG_DATA_HOME", "/tmp/jxpi-xdg-test")
     assert default_home() == Path("/tmp/jxpi-xdg-test/jxpi")
+
+
+# --- run-006 F10: relative JXPI_HOME override --------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX home semantics")
+def test_default_home_relative_jxpi_home_absolutized(monkeypatch, tmp_path):
+    from jxpi.config import default_home
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("JXPI_HOME", "relative/home")
+    home = default_home()
+    assert home.is_absolute()
+    assert home == Path.cwd() / "relative/home"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX home semantics")
+def test_default_home_tilde_jxpi_home_expanded(monkeypatch):
+    from jxpi.config import default_home
+
+    monkeypatch.setenv("JXPI_HOME", "~/jxpi-test")
+    home = default_home()
+    assert home == Path.home() / "jxpi-test"
+    assert "~" not in str(home)
+
+
+def test_default_home_absolute_jxpi_home_unchanged(monkeypatch, tmp_path):
+    from jxpi.config import default_home
+
+    absolute = tmp_path / "jxpi-abs-test"
+    monkeypatch.setenv("JXPI_HOME", str(absolute))
+    assert default_home() == absolute
+
+
+def test_default_home_repo_internal_still_rejected(monkeypatch, project):
+    """Guard: absolutizing JXPI_HOME must not weaken validate_storage."""
+    from jxpi.config import default_home
+
+    root = Path(project["root"])
+    monkeypatch.setenv("JXPI_HOME", str(root / "jxpi-home"))
+    with pytest.raises(SafetyError):
+        validate_storage(default_home())
