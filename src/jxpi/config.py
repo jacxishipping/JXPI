@@ -15,7 +15,7 @@ from .security import no_links, validate_storage
 
 def default_home() -> Path:
     if os.environ.get("JXPI_HOME"):
-        return Path(os.environ["JXPI_HOME"])
+        return Path(os.environ["JXPI_HOME"]).expanduser().absolute()
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA")
         base = Path(local_app_data) if local_app_data else Path.home() / "AppData/Local"

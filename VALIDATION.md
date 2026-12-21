@@ -7,8 +7,9 @@ installation in these sessions.
 Validation covers two executed sessions: the original Windows session below and
 a Linux session on 2026-12-18 at commit
 `bd55dcfa693126d133dbccd5b262dff8b2e16a86`, including a permissions fix made
-during that Linux work and a separate scratch Tree-sitter runtime check the
-same day (see "Linux validation").
+during that Linux work, a separate scratch Tree-sitter runtime check the
+same day, and follow-up extraction fixes executed on Linux on 2026-12-19
+(run-005) and 2026-12-21 (run-006, base `dcfd98b`) (see "Linux validation").
 
 ## Environment (Windows, original session)
 
@@ -195,13 +196,157 @@ on the unfixed code and passes after:
   The 10-language probe now extracts C `main`, C++ class/methods, and
   Ruby class via Tree-sitter directly, with no heuristic losses;
   broken-syntax degradation (confidence 0.4) is unchanged.
-- Remaining bounded limitations of the syntax-level extractor:
-  qualified names are classified as methods even for namespace scopes
-  (the grammar does not distinguish them syntactically), operator
-  overloads and C++ `enum_specifier` extract no Tree-sitter symbol,
-  Ruby `module`/singleton methods and JS arrow functions remain
-  unmapped, and declarator chains deeper than the 8-layer bound
-  degrade to no symbol rather than a wrong one.
+- Remaining bounded limitations of the syntax-level extractor
+  at that point — namespace-scope method classification,
+  operator overloads, C++ `enum_specifier`, Ruby
+  module/singleton methods, JS arrow functions, and the
+  8-layer declarator bound — are addressed by the run-006
+  change below (namespace pre-scan classification, operator
+  and conversion-operator extraction, gated enums, Ruby modules
+  and singletons, JS/TS function bindings, depth bound raised
+  to 32). The residuals that remain after run-006 are listed
+  under "Known limitations from the Linux work".
+
+### Tree-sitter extraction follow-ups and JXPI_HOME absolutization (2026-12-21, run-006)
+
+The bounded limitations listed at the end of the run-005 section
+above are addressed in the accompanying change, each with
+regression tests asserting the Tree-sitter path directly
+(`tree_sitter_parse()`, confidence 0.75) and skipping cleanly
+when the pack is absent. Base is merged `main` at `dcfd98b`
+(PR #1). The parser revision is bumped to `jxpi-3`, so the first
+rescan of an existing index reparses every file once and picks
+up the new symbols; a rescan-invalidation test proves the
+stale-revision path.
+
+- **C/C++ enums, operators, prototypes, namespaces, templates,
+  depth (F1, F5–F9).** `enum_specifier` extracts as `enum`
+  behind a body-or-forward gate, so elaborated use sites
+  (`enum Color c;`, `void f(enum Color e)`) add no duplicate
+  and the bogus heuristic enum named `class` is gone. Operator
+  overloads extract via the `operator_name` leaf and conversion
+  operators via `operator_cast` (`S.operator int`, including
+  `operator const char*`). Prototypes (`declaration` /
+  `field_declaration`) extract under an innermost-function-
+  declarator rule that still excludes function-pointer variables
+  (`int (*fp)(int);` yields no symbol); multi-declarator,
+  friend, block-scope, and template prototypes follow the same
+  rule. Declaration/definition pairs deduplicate
+  definition-preferred on qualified name + kind + normalised
+  parameters + trailing qualifiers + template arguments, so
+  overloads (`m()` vs `m(int)`, `const`/`&`/`noexcept`
+  variants) survive while redeclarations collapse to one
+  symbol; east-const spellings (`const S&` vs `S const&`)
+  normalise to the same key and merge. Namespaces are
+  non-emitting parent scopes (`N.f`, `N.M.f`, `N.User`, C++17
+  `namespace A::B::C`), and a pre-scan of namespace/class paths
+  classifies qualified definitions: namespace free functions
+  stay `function` (`N::g`), known class scopes stay `method`
+  (`User::login`, `N.User.login`), unknown scopes keep the
+  previous `method` fallback. `union_specifier` extracts as
+  `class` behind the same gate as enums. Template scopes strip
+  to the type name at every level (`Box<T>::get` → `Box.get`,
+  matching the class symbol for DEFINES joins), and
+  template-function specialisations (`f<int>`) extract as `f`.
+  Both declarator bounds rise from 8 to 32 (12-pointer
+  declarators and 10-deep qualified scopes extract; beyond the
+  bound still degrades to no symbol), and an empty qualified
+  name (`void A::() {}`) emits nothing.
+- **Ruby modules and singletons (F2).** `module` extracts under
+  a new `module` kind (schema-safe; modules do not enter the
+  MCP classes tool or architecture class claims) and parents
+  its subtree (`M.make`, `M.C`, `M.C.build`). Singleton methods
+  extract as methods with receiver qualification
+  (`def self.make`, `def C.make` → `C.make`,
+  `def Foo.make` → `Foo.make`). `Outer::Inner` class/module
+  names normalise to qualified `Outer.Inner` with leaf name
+  `Inner`.
+- **JS/TS function bindings (F3).** Arrow, function-expression,
+  and generator bindings extract: `variable_declarator`
+  bindings as functions (`f`, exported `g`, TS `fetchUser`,
+  nested `outer.inner`), class fields (`field_definition` /
+  `public_field_definition`) and object-literal `pair` values
+  as methods (`C.field`, `#priv` verbatim as `C.#priv`).
+  Parenthesised values unwrap; destructuring, ternary/call/
+  member values, string/computed names, and type-only fields
+  emit nothing. Abstract classes extract as `class`, and
+  `abstract_method_signature` / `method_signature` as methods
+  (`I.go`); function-typed `property_signature` stays
+  unmapped. CommonJS assignment exports
+  (`exports.f = () => {}`) remain unmapped (see Known
+  limitations); the object-literal form
+  (`module.exports = { g: () => 1 }`) extracts via `pair`.
+- **Rust impls and traits (F4).** `impl_item` is a
+  non-emitting parent scope, so impl methods qualify and
+  classify as methods (`S.run`, generic `Box.get`, scoped
+  `a.Box.get`, `str.go`, `i32.fmt`); unresolvable impl types
+  (tuples, slices) fail closed to bare functions. Trait
+  signatures extract as methods (`T.go`, defaults `T.def`);
+  the same node in an `extern "C"` block extracts as a
+  function, not a method.
+- **Same-line duplicate guard (R-1).** After prototype dedup
+  the Tree-sitter path collapses duplicate
+  `(qualified_name, start_line)` symbols keeping the first in
+  document order (definition preference from dedup still wins
+  for same-line declaration/definition pairs). This guarantees
+  the schema `UNIQUE(file_id, qualified_name, start_line)`
+  invariant the indexer relies on; multi-line overloads are
+  unaffected.
+- **`JXPI_HOME` absolutization (F10).** `default_home()` now
+  returns `Path(...).expanduser().absolute()` for `JXPI_HOME`,
+  mirroring `no_links()`; storage validation still rejects
+  in-repository and symlinked destinations (see Known
+  limitations).
+- Suite after the fixes: **145 passed** with parsers
+  installed; **39 passed, 106 skipped** without. Base
+  `dcfd98b`: 38 passed / 34 passed + 4 skipped. The delta is
+  107 new tests (95 implementation tests, 5 security
+  return-loop tests, 2 C++17-namespace/deep-class tests, 5
+  same-line tests): with parsers 38 + 107 = 145; without, 5
+  new non-Tree-sitter tests pass and 102 new Tree-sitter
+  tests skip (39 passed, 4 + 102 = 106 skipped). Ruff check
+  and format clean; test-gap covered=2, gap=0. Fail-before:
+  89 of the 95 implementation tests fail on `dcfd98b`; the
+  other 6 are guards that pass on the base by design
+  (40-pointer bound, empty qualified name, unknown-scope
+  method fallback, CommonJS assignment exclusion, absolute
+  `JXPI_HOME` unchanged, repository-internal `JXPI_HOME` still
+  rejected). The 5 same-line tests fail before the collapse
+  fix (duplicate keys / scan `IntegrityError`) and pass after.
+- Independent verdicts: QA **PASS** (full suite both
+  configurations, probe re-run, symbol-loss diff, fail-before
+  re-verified in scratch); security **PASS after 1 return
+  loop** (initial FAIL on a cubic namespace pre-scan and
+  unbounded dedup/Ruby recursion; remediation caps pre-scan
+  prefix work at depth 64, bounds the parameter-skeleton
+  recursion at 32 with a fail-safe dedup key, makes Ruby scope
+  handling iterative, and catches `MemoryError` so
+  pathological files degrade instead of escaping — re-audit
+  PASS, with a C++17 three-segment namespace defect found in
+  re-audit and fixed with its regression test); code review
+  **APPROVE after 1 return loop** (initial REJECT on
+  same-line duplicates crashing `Indexer.scan`; the collapse
+  guard above plus 5 regression tests convert it to APPROVE).
+  Broken-syntax degradation (confidence 0.4) is unchanged.
+- Probe and symbol-loss: the 10-language probe via
+  `tree_sitter_parse()` directly, extended with F1–F9
+  samples, matches the expected symbols for every fix. The
+  heuristic-vs-Tree-sitter loss diff is `lost=[]` except two
+  bogus heuristic artifacts whose removal is the fix itself:
+  the whitelisted F1 enum named `class` (heuristic regex
+  matching `enum class`) and a heuristic `self` function
+  (regex matching `def self`). Self-indexing JXPI itself
+  yields an identical Python symbol set before and after
+  (370 symbols, 48 files), confirming no Python-path
+  regression.
+- Benchmark (250 files, run 2 of 2; run 1 search samples were
+  noisy): initial scan **0.942 s** (run-005: 0.939 s),
+  unchanged **0.663 s** / 0 vectors, one-file **0.559 s** / 1
+  vector, keyword **9.470 ms** (8.416), semantic **10.317 ms**
+  (9.88), hybrid **12.225 ms** (12.065), peak RSS about
+  **53.4 MiB**, database **1,245,184 bytes** (identical),
+  integrity ok. No regression beyond run-to-run noise on this
+  synthetic workload; not a monorepo claim.
 
 ### Measured performance on Linux
 
@@ -226,17 +371,93 @@ conditions, not a platform claim.
 
 ### Known limitations from the Linux work
 
-- Tree-sitter extraction gaps (C/C++ function names, Ruby classes) and
-  the XDG relative-path edge were fixed on 2026-12-19; see
-  "Tree-sitter extraction and XDG fixes" above for the remaining
-  bounded limitations (namespace-scope method classification, operator
-  overloads, `enum_specifier`, Ruby module/singleton methods, JS arrow
-  functions, declarator depth bound).
-- A relative `JXPI_HOME` remains an explicit operator override that
-  `Settings.load()` absolutizes against the working directory;
-  storage validation still rejects in-repository and symlinked
-  destinations. The Windows `LOCALAPPDATA` empty-value guard was
-  reviewed by inspection only; no Windows host exercised it.
+- Tree-sitter extraction is syntax-level (`status="partial"`).
+  After run-006 (2026-12-21) the remaining bounded limitations
+  are:
+  - CommonJS assignment exports (`exports.f = () => {}`,
+    `module.exports = function() {}`) extract no symbol; the
+    name lives in a member-expression assignment with several
+    shapes. Declaration bindings and object-literal `pair`
+    arrows (including `module.exports = { g: () => 1 }`) do
+    extract.
+  - A namespace free function whose namespace is declared only
+    in a header (not in the parsed file) may stay classified
+    `method` under the unknown-scope fallback; its qualified
+    name is still correct. Namespaces declared in-file
+    classify correctly.
+  - Prototype/definition deduplication is per parsed file:
+    cross-file declaration/definition pairs both survive as
+    symbols.
+  - Rust `mod` items do not qualify their contents
+    (`mod m { impl S { … } }` yields `S.run`, not `m.S.run`),
+    and trait associated types/constants extract no symbol.
+  - TypeScript parameter properties
+    (`constructor(private f = () => 1)`) and string-named or
+    computed field/signature names extract no symbol.
+  - `class`/`struct` specifier use sites still emit duplicate
+    class symbols qualified by the enclosing function
+    (`void f(struct S* s)` also yields `f.S`); this predates
+    run-006 (identical on `dcfd98b`) — the body-or-forward
+    gate was applied to enums and unions only.
+  - Same-line overloads collapse to the first symbol: the
+    schema `UNIQUE(file_id, qualified_name, start_line)`
+    cannot store two same-line symbols with one qualified
+    name, so the parser keeps the first in document order
+    (definition preference applied first). Overloads on
+    distinct lines are all stored.
+  - A `function_declaration` inside a JS class static block
+    classifies as a method (`C.sf`); variable bindings in the
+    same block stay functions (`C.sa`).
+  - Ruby `class << obj` attributes its methods to the
+    enclosing class (`class << self` correctly yields
+    `C.via_sclass`).
+  - Dedup normalisation is fail-safe where spellings differ
+    beyond its rules: array parameters (`int x[3]`) versus
+    pointer parameters (`int* x`) keep both symbols rather
+    than merging. East-const spellings merge correctly
+    (qualifier collection is position-independent;
+    QA-verified `const S&` declaration with `S const&`
+    definition yields one symbol, while `const` versus
+    non-`const` and `S&` versus `S&&` stay distinct).
+  - Pre-existing, outside the Tree-sitter path: same-line
+    repeated Python uppercase constants (`FOO = 1; FOO = 2`)
+    emit duplicate symbols and crash `Indexer.scan` with the
+    same UNIQUE `IntegrityError`. Byte-identical on `dcfd98b`
+    and untouched by run-006; extending the same-line
+    collapse to the Python AST path is a follow-up candidate.
+  - Pathological nesting degrades per symbol, never
+    file-wide: declarator/scope bounds (32), the
+    namespace/class classification sets (prefixes capped at
+    depth 64 — beyond it, qualified-scope classification
+    falls back to `method` while qualified names stay exact
+    and direct definitions are unaffected), Ruby scope
+    segments (iterative, capped at 4096), and a `MemoryError`
+    handler that degrades the file to heuristic extraction
+    instead of escaping. Namespace prefix joins and aggregate
+    qualified-name storage remain quadratic in total
+    characters at extreme depth (pre-existing emission cost),
+    bounded by the file-size cap; the worst measured crafted
+    case (a ~1 MiB, 50,000-deep namespace nest) parses in
+    about 10 s on the validation VM.
+  - Pre-existing grammar/error-tree residuals: a
+    global-qualified member definition with a class return
+    type absorbs the return type as a scope
+    (`S ::S::make()` → `S.S.make`; identical on `dcfd98b`, a
+    tree-sitter-cpp parse shape), and an unparenthesised Ruby
+    scope receiver (`def M::C.build`) misparses under the
+    pinned grammar to a `M.C` method at confidence 0.4 (the
+    parenthesised form extracts correctly). A class
+    specialisation member and its primary-template prototype
+    share the stripped qualified name (`Box.get`) and
+    deduplicate as one symbol.
+- `default_home()` now absolutizes an explicit `JXPI_HOME`
+  override itself (`expanduser().absolute()`, run-006 F10);
+  `absolute()` does not resolve symlinks, and storage
+  validation still rejects in-repository and symlinked
+  destinations (security-audited, including relative `../`
+  escapes and a symlinked `HOME`). The Windows
+  `LOCALAPPDATA` empty-value guard was reviewed by inspection
+  only; no Windows host exercised it.
 
 ## Acceptance status
 
@@ -246,7 +467,7 @@ conditions, not a platform claim.
 | Multiple repositories and cross-project retrieval | Yes | Validation includes JXPI and an explicit sample fixture |
 | Python AST, declarations, static relationships | Yes | Dynamic behavior and full type resolution remain incomplete |
 | Requested language classification | Yes | Rich language coverage requires more tested adapters |
-| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe, see "Tree-sitter runtime check"); C/C++ declarator names, Ruby classes, and C++ classes extract after the 2026-12-19 fix (38 passed with parsers) | Bounded syntax-level extraction: namespace scopes classify as methods, operator overloads and C++ `enum_specifier` extract no Tree-sitter symbol, Ruby module/singleton methods and JS arrow functions unmapped, declarator chains beyond 8 layers degrade to no symbol; not runtime tested on Windows |
+| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006 section); C/C++ declarator names, prototypes, operators including conversion operators, gated enums/unions, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, and Rust impl/trait methods extract after the 2026-12-19 and 2026-12-21 fixes (**145 passed** with parsers) | Bounded syntax-level extraction (see "Known limitations"): CommonJS assignment exports unmapped, header-only namespace functions may stay `method`, cross-file decl/def duplicates remain, Rust `mod` qualification absent, TS parameter properties and string/computed names unmapped, class/struct use-site duplicates pre-existing, same-line overloads collapse to first (DB UNIQUE limit), classification sets capped at depth 64; not runtime tested on Windows |
 | API/database extraction | Tested supported declarations | Comprehensive schemas, middleware, migrations and ORM relations remain partial |
 | Architecture reports with evidence | Yes, all 20 topics | Unknowns remain where evidence is insufficient |
 | Full-text and real semantic/hybrid search | Yes, LSA | Pretrained neural model not installed or tested |
@@ -257,7 +478,7 @@ conditions, not a platform claim.
 | Skill and global instruction policy | Bundle and isolated install verified | Live user installation blocked; Codex restart required afterward |
 | Security check and SQLite integrity | Passed on actual validation data | Pattern-based secret detection and process-tree listener audit have stated limits |
 | Backups/restoration | Yes | Filesystem protection; no application-level encryption |
-| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; relative `JXPI_HOME` remains an explicit override absolutized downstream |
+| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix; relative `JXPI_HOME` absolutized in `default_home()` (`expanduser().absolute()`) after the 2026-12-21 fix | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; storage validation still rejects in-repository and symlinked destinations |
 
 ## Finish the user-level installation
 

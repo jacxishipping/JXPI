@@ -58,7 +58,7 @@ def parser_revision(language: str) -> str:
         pack = importlib.metadata.version("tree-sitter-language-pack")
     except importlib.metadata.PackageNotFoundError:
         pack = "absent"
-    return f"jxpi-2;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
+    return f"jxpi-3;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
 
 
 def _name(node: ast.AST) -> str:
@@ -313,89 +313,622 @@ NODE_KINDS = {
     "function_declaration": "function",
     "function_definition": "function",
     "function_item": "function",
+    "function_signature_item": "function",
     "method_definition": "method",
     "method_declaration": "method",
     "method": "method",
+    "singleton_method": "method",
+    "abstract_method_signature": "method",
+    "method_signature": "method",
     "class_declaration": "class",
+    "abstract_class_declaration": "class",
     "class_definition": "class",
     "class": "class",
     "class_specifier": "class",
     "struct_item": "class",
     "struct_specifier": "class",
+    "union_specifier": "class",
     "interface_declaration": "interface",
     "trait_item": "interface",
     "enum_declaration": "enum",
     "enum_item": "enum",
+    "enum_specifier": "enum",
+    "module": "module",
     "type_alias_declaration": "type",
     "type_spec": "type",
 }
 
+_FUNCTION_VALUE_TYPES = {"arrow_function", "function_expression", "generator_function"}
+_LEAF_TYPES = {
+    "identifier",
+    "field_identifier",
+    "destructor_name",
+    "operator_name",
+    "qualified_identifier",
+    "operator_cast",
+    "template_function",
+}
+_SIGNATURE_NAME_GATES = {"abstract_method_signature", "method_signature"}
 
-def _declarator_name(node, data: bytes) -> tuple[str, str] | None:
-    """Resolve a C-family function name from its declarator chain.
 
-    C/C++ ``function_definition`` nodes have no ``name`` field; the
-    identifier sits inside nested declarators (function, pointer,
-    parenthesized, array, reference). Unwrap via the ``declarator``
-    field, bounded to 8 layers, to an identifier leaf. A
-    ``qualified_identifier`` leaf (``User::login``) yields the final
-    identifier plus its scope-qualified name. Returns
-    ``(name, qualified_override)`` where the override is ``""`` unless
-    a scope was found, or ``None`` when no identifier leaf is reached
-    (degrades to the pre-fix behaviour: no symbol).
-    """
-    current = node.child_by_field_name("declarator")
-    for _ in range(8):
-        if current is None:
+def _node_text(node, data: bytes) -> str:
+    return data[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _collapsed(node, data: bytes) -> str:
+    return " ".join(_node_text(node, data).split())
+
+
+def _scope_text(node, data: bytes) -> str:
+    if node.type == "template_type":
+        name_node = node.child_by_field_name("name")
+        if name_node is not None:
+            return _node_text(name_node, data)
+    return _node_text(node, data).replace("::", ".")
+
+
+def _operator_cast_name(node, data: bytes) -> str:
+    abstract = node.child_by_field_name("declarator")
+    for _ in range(32):
+        if abstract is None or abstract.type == "abstract_function_declarator":
+            break
+        next_node = abstract.child_by_field_name("declarator")
+        if next_node is None:
+            next_node = next(
+                (c for c in abstract.named_children if c.type.endswith("_declarator")), None
+            )
+        abstract = next_node
+    if abstract is not None:
+        params = abstract.child_by_field_name("parameters")
+        if params is not None:
+            return " ".join(
+                data[node.start_byte : params.start_byte].decode("utf-8", errors="replace").split()
+            )
+    type_node = node.child_by_field_name("type")
+    if type_node is not None:
+        return "operator " + _collapsed(type_node, data)
+    return "operator " + _node_text(node, data).split("(", 1)[0].removeprefix("operator").strip()
+
+
+def _template_args(node, data: bytes) -> str:
+    args = node.child_by_field_name("arguments")
+    return _collapsed(args, data) if args is not None else ""
+
+
+def _resolve_leaf(leaf, data: bytes, depth: int = 0):
+    """Return (name, override, is_global, template_args, cast_node) or None."""
+    if leaf.type in {"identifier", "field_identifier", "destructor_name", "operator_name"}:
+        name = _node_text(leaf, data)
+        return (name, "", False, "", None) if name else None
+    if leaf.type == "operator_cast":
+        return (_operator_cast_name(leaf, data), "", False, "", leaf)
+    if leaf.type == "template_function":
+        name_node = leaf.child_by_field_name("name")
+        if name_node is None:
             return None
-        if current.type in {"identifier", "field_identifier", "destructor_name"}:
-            return data[current.start_byte : current.end_byte].decode("utf-8"), ""
-        if current.type == "qualified_identifier":
-            # The grammar nests qualified_identifier on the name side
-            # (A::B::f -> scope A, name qualified B::f); walk the chain
-            # so the leaf identifier is the name and every scope joins.
-            scopes = []
-            qualified_node = current
-            name = None
-            for _ in range(8):
-                scope_node = qualified_node.child_by_field_name("scope")
-                name_node = qualified_node.child_by_field_name("name")
-                if scope_node is not None:
-                    scopes.append(data[scope_node.start_byte : scope_node.end_byte].decode("utf-8"))
-                if name_node is None:
-                    return None
-                if name_node.type == "qualified_identifier":
-                    qualified_node = name_node
-                    continue
-                name = data[name_node.start_byte : name_node.end_byte].decode("utf-8")
-                break
-            if name is None:
+        name = _node_text(name_node, data)
+        return (name, "", False, _template_args(leaf, data), None) if name else None
+    if leaf.type == "qualified_identifier":
+        is_global = leaf.child_by_field_name("scope") is None
+        scopes: list[str] = []
+        node = leaf
+        for _ in range(32):
+            scope_node = node.child_by_field_name("scope")
+            name_node = node.child_by_field_name("name")
+            if scope_node is not None:
+                if scope_node.type == "qualified_identifier":
+                    inner = _resolve_leaf(scope_node, data, depth + 1) if depth < 32 else None
+                    if inner is not None:
+                        scopes.extend(seg for seg in inner[1].split(".") if seg)
+                else:
+                    seg = _scope_text(scope_node, data)
+                    if seg:
+                        scopes.append(seg)
+            if name_node is None:
                 return None
-            if not scopes:
-                # Bare global scope (``::f``): the grammar gives the
-                # qualified_identifier no scope field. It is a plain
-                # free function, not a method with a ".f" name.
-                return name, ""
-            qualified = ".".join(s.replace("::", ".") for s in scopes) + "." + name
-            return name, qualified
+            if name_node.type == "qualified_identifier":
+                node = name_node
+                continue
+            resolved = _resolve_leaf(name_node, data, depth + 1)
+            if resolved is None:
+                return None
+            name, _ov, _g, args, cast_node = resolved
+            if not name:
+                return None
+            override = ".".join([*scopes, name]) if scopes else ""
+            return (name, override, is_global, args, cast_node)
+        return None
+    return None
+
+
+def _chain_to_leaf(declarator, data: bytes) -> list:
+    chain = []
+    current = declarator
+    for _ in range(32):
+        if current is None:
+            break
+        chain.append(current)
+        if current.type in _LEAF_TYPES:
+            break
         next_node = current.child_by_field_name("declarator")
         if next_node is None and current.type in {
             "parenthesized_declarator",
             "reference_declarator",
         }:
-            # These declarators carry no "declarator" field; the inner
-            # declarator is their single declarator/identifier child.
             for child in current.named_children:
-                if child.type.endswith("_declarator") or child.type in {
-                    "identifier",
-                    "field_identifier",
-                    "qualified_identifier",
-                    "destructor_name",
-                }:
+                if child.type.endswith("_declarator") or child.type in _LEAF_TYPES:
                     next_node = child
                     break
         current = next_node
+    return chain
+
+
+@dataclass
+class _Declarator:
+    name: str
+    override: str
+    is_global: bool
+    template_args: str
+    innermost_fd: object
+    cast_node: object
+
+
+def _declarator_name(node, data: bytes) -> _Declarator | None:
+    """Resolve a C-family function name from its declarator chain."""
+    declarator = node.child_by_field_name("declarator")
+    if declarator is None:
+        return None
+    chain = _chain_to_leaf(declarator, data)
+    if not chain or chain[-1].type not in _LEAF_TYPES:
+        return None
+    resolved = _resolve_leaf(chain[-1], data)
+    if resolved is None:
+        return None
+    name, override, is_global, args, cast_node = resolved
+    if not name:
+        return None
+    innermost_fd = None
+    for item in chain:
+        if item.type == "function_declarator":
+            innermost_fd = item
+    return _Declarator(name, override, is_global, args, innermost_fd, cast_node)
+
+
+def _prototype_resolve(declarator, data: bytes) -> _Declarator | None:
+    """Resolve a prototype declarator via the innermost-FD rule (F5)."""
+    chain = _chain_to_leaf(declarator, data)
+    if not chain or chain[-1].type not in _LEAF_TYPES:
+        return None
+    leaf = chain[-1]
+    if leaf.type == "operator_cast":
+        resolved = _resolve_leaf(leaf, data)
+        if resolved is None:
+            return None
+        name, override, is_global, args, cast_node = resolved
+        return _Declarator(name, override, is_global, args, None, cast_node)
+    innermost_fd = None
+    innermost_index = -1
+    for index, item in enumerate(chain):
+        if item.type == "function_declarator":
+            innermost_fd = item
+            innermost_index = index
+    if innermost_fd is None:
+        return None
+    between = chain[innermost_index + 1 : -1]
+    if any(item.type != "parenthesized_declarator" for item in between):
+        return None
+    resolved = _resolve_leaf(leaf, data)
+    if resolved is None:
+        return None
+    name, override, is_global, args, cast_node = resolved
+    if not name:
+        return None
+    return _Declarator(name, override, is_global, args, innermost_fd, cast_node)
+
+
+class _TooDeepError(ValueError):
+    pass
+
+
+def _skeleton(node, data: bytes, depth: int = 0) -> str:
+    if depth > 32:
+        raise _TooDeepError("declarator nesting beyond dedup-key bound")
+    if node is None:
+        return ""
+    kind = node.type
+    if kind in {"identifier", "field_identifier"}:
+        return ""
+    if kind == "pointer_declarator":
+        return "*" + _skeleton(node.child_by_field_name("declarator"), data, depth + 1)
+    if kind == "reference_declarator":
+        token = "&&" if _node_text(node, data).startswith("&&") else "&"
+        child = next(
+            (
+                c
+                for c in node.named_children
+                if c.type.endswith("_declarator") or c.type in _LEAF_TYPES
+            ),
+            None,
+        )
+        return token + _skeleton(child, data, depth + 1)
+    if kind == "array_declarator":
+        return _skeleton(node.child_by_field_name("declarator"), data, depth + 1) + "[]"
+    if kind == "function_declarator":
+        return (
+            _skeleton(node.child_by_field_name("declarator"), data, depth + 1)
+            + "("
+            + _normalised_params(node.child_by_field_name("parameters"), data, depth + 1)
+            + ")"
+        )
+    if kind == "parenthesized_declarator":
+        child = node.named_children[0] if node.named_children else None
+        return "(" + _skeleton(child, data, depth + 1) + ")"
+    if kind == "init_declarator":
+        return _skeleton(node.child_by_field_name("declarator"), data, depth + 1)
+    if kind == "abstract_pointer_declarator":
+        return "*" + _skeleton(node.child_by_field_name("declarator"), data, depth + 1)
+    if kind == "abstract_function_declarator":
+        return (
+            _skeleton(node.child_by_field_name("declarator"), data, depth + 1)
+            + "("
+            + _normalised_params(node.child_by_field_name("parameters"), data, depth + 1)
+            + ")"
+        )
+    if kind == "abstract_array_declarator":
+        return _skeleton(node.child_by_field_name("declarator"), data, depth + 1) + "[]"
+    if kind == "abstract_parenthesized_declarator":
+        child = node.named_children[0] if node.named_children else None
+        return "(" + _skeleton(child, data, depth + 1) + ")"
+    return _collapsed(node, data)
+
+
+def _normalised_params(params_node, data: bytes, depth: int = 0) -> str:
+    if params_node is None:
+        return ""
+    parts = []
+    for param in params_node.named_children:
+        if param.type == "variadic_parameter":
+            parts.append("...")
+            continue
+        if param.type not in {"parameter_declaration", "optional_parameter_declaration"}:
+            parts.append(_collapsed(param, data))
+            continue
+        quals = [_node_text(c, data) for c in param.named_children if c.type == "type_qualifier"]
+        type_node = param.child_by_field_name("type")
+        type_text = _collapsed(type_node, data) if type_node is not None else ""
+        skeleton = _skeleton(param.child_by_field_name("declarator"), data, depth + 1)
+        parts.append(" ".join([*quals, type_text]).strip() + skeleton)
+    if parts == ["void"]:
+        return ""
+    return ",".join(parts)
+
+
+def _trailing_qualifiers(fd_node, data: bytes) -> str:
+    if fd_node is None:
+        return ""
+    parts = []
+    seen_params = False
+    for child in fd_node.named_children:
+        if child.type == "parameter_list":
+            seen_params = True
+            continue
+        if not seen_params:
+            continue
+        if child.type in {"type_qualifier", "ref_qualifier", "noexcept", "exception_specification"}:
+            parts.append(_collapsed(child, data))
+    return " ".join(parts)
+
+
+def _cast_abstract_function(cast_node):
+    current = cast_node.child_by_field_name("declarator")
+    for _ in range(32):
+        if current is None or current.type == "abstract_function_declarator":
+            return current
+        next_node = current.child_by_field_name("declarator")
+        if next_node is None:
+            next_node = next(
+                (c for c in current.named_children if c.type.endswith("_declarator")), None
+            )
+        current = next_node
     return None
+
+
+def _dedup_key(resolved: _Declarator, qualified: str, kind: str, data: bytes):
+    try:
+        if resolved.cast_node is not None:
+            abstract = _cast_abstract_function(resolved.cast_node)
+            if abstract is None:
+                return None
+            params = _normalised_params(abstract.child_by_field_name("parameters"), data)
+            trailing = _trailing_qualifiers(abstract, data)
+        elif resolved.innermost_fd is not None:
+            params = _normalised_params(
+                resolved.innermost_fd.child_by_field_name("parameters"), data
+            )
+            trailing = _trailing_qualifiers(resolved.innermost_fd, data)
+        else:
+            return None
+    except _TooDeepError:
+        return None  # fail-safe: no dedup for pathological declarators
+    return (qualified, kind, params, trailing, resolved.template_args)
+
+
+def _apply_prototype_dedup(pending: list) -> list:
+    definition_keys = {key for _sym, key, is_proto in pending if key is not None and not is_proto}
+    seen_prototype_keys = set()
+    kept = []
+    for sym, key, is_proto in pending:
+        if key is not None and is_proto:
+            if key in definition_keys:
+                continue
+            if key in seen_prototype_keys:
+                continue
+            seen_prototype_keys.add(key)
+        kept.append(sym)
+    return kept
+
+
+def _collapse_duplicate_symbols(symbols: list) -> list:
+    """Collapse duplicate (qualified_name, start_line) symbols, first wins.
+
+    The symbols table enforces UNIQUE(file_id, qualified_name,
+    start_line); same-line overloads, field+pair bindings, or reopened
+    modules would otherwise crash Indexer.scan with IntegrityError.
+    """
+    seen = set()
+    kept = []
+    for sym in symbols:
+        key = (sym["qualified_name"], sym["start_line"])
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(sym)
+    return kept
+
+
+def _specifier_is_declaration(node, parent_node) -> bool:
+    if node.child_by_field_name("body") is not None:
+        return True
+    if parent_node is None:
+        return True
+    if parent_node.type in {
+        "translation_unit",
+        "declaration_list",
+        "field_declaration_list",
+        "template_declaration",
+        "linkage_specification",
+    }:
+        return True
+    if parent_node.type in {
+        "declaration",
+        "field_declaration",
+    } and not parent_node.children_by_field_name("declarator"):
+        return True
+    return False
+
+
+def _specifier_name(node, data: bytes) -> str | None:
+    name_node = node.child_by_field_name("name")
+    if name_node is None:
+        return None
+    if name_node.type == "template_type":
+        inner = name_node.child_by_field_name("name")
+        return _node_text(inner, data) if inner is not None else None
+    return _node_text(name_node, data)
+
+
+def _namespace_segments(node, data: bytes) -> list[str]:
+    name_node = node.child_by_field_name("name")
+    if name_node is None:
+        return []
+    if name_node.type == "namespace_identifier":
+        return [seg for seg in [_node_text(name_node, data)] if seg]
+    if name_node.type == "nested_namespace_specifier":
+        segments: list[str] = []
+        stack = list(reversed(name_node.named_children))
+        while stack:
+            current = stack.pop()
+            if current.type == "namespace_identifier":
+                text = _node_text(current, data)
+                if text:
+                    segments.append(text)
+            elif current.type == "nested_namespace_specifier":
+                stack.extend(reversed(current.named_children))
+        return segments
+    return []
+
+
+def _collect_scopes(root, data: bytes):
+    namespace_paths: set[str] = set()
+    class_paths: set[str] = set()
+    ns_list: list[str] = []
+    # Stack frames: (node, parent_node, class_prefix, ns_pop_count).
+    # ns_pop_count >= 0 marks an exit frame that pops that many segments.
+    stack = [(root, None, "", -1)]
+    while stack:
+        node, parent_node, class_prefix, ns_pop = stack.pop()
+        if ns_pop >= 0:
+            if ns_pop:
+                del ns_list[len(ns_list) - ns_pop :]
+            continue
+        pushed = 0
+        if node.type == "namespace_definition":
+            segments = _namespace_segments(node, data)
+            old_depth = len(ns_list)
+            ns_list.extend(segments)
+            pushed = len(segments)
+            # Only prefixes this node newly completes; capped depth
+            # keeps pathological nesting linear.
+            for index in range(old_depth + 1, min(len(ns_list), 64) + 1):
+                namespace_paths.add(".".join(ns_list[:index]))
+        elif node.type == "namespace_alias_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and len(ns_list) < 64:
+                namespace_paths.add(".".join([*ns_list, _node_text(name_node, data)]))
+        elif node.type in {"class_specifier", "struct_specifier", "union_specifier"}:
+            if _specifier_is_declaration(node, parent_node):
+                name = _specifier_name(node, data)
+                if name:
+                    prefix = class_prefix or ".".join(ns_list)
+                    path = prefix + "." + name if prefix else name
+                    if path.count(".") < 64:
+                        class_paths.add(path)
+                    class_prefix = path
+        if pushed:
+            stack.append((node, parent_node, class_prefix, pushed))
+        if node.type == "function_definition":
+            continue
+        stack.extend((child, node, class_prefix, -1) for child in reversed(node.named_children))
+    return namespace_paths, class_paths
+
+
+def _compose_and_classify(
+    namespace_parent, override, is_global, name, namespace_paths, class_paths
+):
+    if is_global:
+        composed = override or name
+        candidates = [composed]
+    else:
+        ns = namespace_parent.split(".") if namespace_parent else []
+        ov = override.split(".") if override else [name]
+        overlap = ns + ov
+        for k in range(min(len(ns), len(ov) - 1), 0, -1):
+            if ns[-k:] == ov[:k]:
+                overlap = ns + ov[k:]
+                break
+        candidates = [".".join(overlap), ".".join(ns + ov), override]
+    chosen = candidates[0]
+    for cand in candidates:
+        scope = cand.rsplit(".", 1)[0] if "." in cand else ""
+        if scope in class_paths or scope in namespace_paths:
+            chosen = cand
+            break
+    scope = chosen.rsplit(".", 1)[0] if "." in chosen else ""
+    if scope in class_paths:
+        kind = "method"
+    elif scope in namespace_paths:
+        kind = "function"
+    elif not override:
+        kind = "function"
+    else:
+        kind = "method"
+    return chosen, kind
+
+
+def _rust_impl_type_name(node, data: bytes):
+    for _ in range(32):
+        if node is None:
+            return None
+        if node.type in {"type_identifier", "primitive_type"}:
+            return _node_text(node, data)
+        if node.type == "scoped_type_identifier":
+            return _node_text(node, data).replace("::", ".")
+        if node.type in {"generic_type", "reference_type"}:
+            node = node.child_by_field_name("type")
+            continue
+        return None
+    return None
+
+
+def _ruby_scope_segments(node, data: bytes) -> list[str]:
+    segments: list[str] = []
+    current = node
+    for _ in range(4096):
+        if current is None:
+            break
+        if current.type == "constant":
+            segments.append(_node_text(current, data))
+            break
+        if current.type != "scope_resolution":
+            break
+        name_node = current.child_by_field_name("name")
+        if name_node is not None:
+            segments.append(_node_text(name_node, data))
+        current = current.child_by_field_name("scope")
+    segments.reverse()
+    return [seg for seg in segments if seg]
+
+
+def _ruby_receiver_base(parent: str, receiver_path: str) -> str:
+    if not parent:
+        return receiver_path
+    if receiver_path == parent or receiver_path.startswith(parent + "."):
+        return receiver_path
+    if "." not in receiver_path and parent.endswith("." + receiver_path):
+        return parent
+    return parent + "." + receiver_path
+
+
+def _singleton_qualified(node, parent: str, name: str, data: bytes) -> str:
+    receiver = node.child_by_field_name("object")
+    if receiver is None:
+        return parent + "." + name if parent else name
+    if receiver.type == "self":
+        base = parent
+    elif receiver.type == "constant":
+        base = _ruby_receiver_base(parent, _node_text(receiver, data))
+    elif receiver.type == "scope_resolution":
+        base = _ruby_receiver_base(parent, ".".join(_ruby_scope_segments(receiver, data)))
+    elif receiver.type == "identifier":
+        base = _node_text(receiver, data)
+    else:
+        base = parent
+    return base + "." + name if base else name
+
+
+def _function_value(node):
+    current = node
+    for _ in range(32):
+        if current is None:
+            return None
+        if current.type in _FUNCTION_VALUE_TYPES:
+            return current
+        if current.type == "parenthesized_expression" and current.named_children:
+            current = current.named_children[0]
+            continue
+        return None
+    return None
+
+
+def _binding_symbol(node, data: bytes):
+    value = _function_value(node.child_by_field_name("value"))
+    if value is None:
+        return None
+    if node.type == "variable_declarator":
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "identifier":
+            return ("function", _node_text(name_node, data))
+        return None
+    if node.type == "field_definition":
+        name_node = node.child_by_field_name("property")
+        if name_node is not None and name_node.type in {
+            "property_identifier",
+            "private_property_identifier",
+        }:
+            return ("method", _node_text(name_node, data))
+        return None
+    if node.type == "public_field_definition":
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type in {
+            "property_identifier",
+            "private_property_identifier",
+        }:
+            return ("method", _node_text(name_node, data))
+        return None
+    if node.type == "pair":
+        name_node = node.child_by_field_name("key")
+        if name_node is not None and name_node.type == "property_identifier":
+            return ("method", _node_text(name_node, data))
+        return None
+    return None
+
+
+def _signature_text(node, data: bytes) -> str:
+    return (
+        data[node.start_byte : min(node.end_byte, node.start_byte + 300)]
+        .decode("utf-8", errors="replace")
+        .split("\n")[0]
+    )
 
 
 def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
@@ -424,46 +957,174 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
         result.confidence = 0.75 if not root.has_error else 0.4
         if root.has_error:
             result.errors.append("Syntax tree contains ERROR or missing nodes")
-        stack = [(root, "", "")]
+        if language in {"c", "cpp"}:
+            namespace_paths, class_paths = _collect_scopes(root, data)
+        else:
+            namespace_paths, class_paths = set(), set()
+        pending: list = []
+        stack = [(root, "", "", None, "", "")]
         while stack:
-            node, parent, parent_kind = stack.pop()
+            node, parent, parent_kind, parent_node, namespace_parent, scope_kind = stack.pop()
             kind = NODE_KINDS.get(node.type)
             name_node = node.child_by_field_name("name")
-            name = (
-                data[name_node.start_byte : name_node.end_byte].decode("utf-8")
-                if name_node
-                else None
-            )
-            qualified_override = ""
-            if kind and name is None and node.type == "function_definition":
+            name = _node_text(name_node, data) if name_node else None
+            override = ""
+            is_global = False
+            ruby_override = None
+            resolved = None
+            binding_locked = False
+            skip_generic = False
+            if node.type in {"class_specifier", "struct_specifier", "union_specifier"}:
+                stripped = _specifier_name(node, data)
+                if stripped:
+                    name = stripped
+            if language == "ruby" and node.type in {"class", "module"} and name_node is not None:
+                if name_node.type == "scope_resolution":
+                    segments = _ruby_scope_segments(name_node, data)
+                    if segments:
+                        name = segments[-1]
+                        ruby_override = ".".join(segments)
+            if node.type in {"enum_specifier", "union_specifier"} and not _specifier_is_declaration(
+                node, parent_node
+            ):
+                kind = None
+            if node.type in _SIGNATURE_NAME_GATES:
+                if name_node is None or name_node.type != "property_identifier":
+                    kind = None
+            if node.type == "function_definition" and name is None:
                 resolved = _declarator_name(node, data)
                 if resolved is not None:
-                    name, qualified_override = resolved
-                    if qualified_override or parent_kind == "class":
+                    name = resolved.name
+                    override = resolved.override
+                    is_global = resolved.is_global
+                    kind = "function"
+            elif node.type in {"declaration", "field_declaration"} and language in {"c", "cpp"}:
+                for declarator in node.children_by_field_name("declarator"):
+                    proto = _prototype_resolve(declarator, data)
+                    if proto is None:
+                        continue
+                    emit_parent, emit_parent_kind = parent, parent_kind
+                    if node.type == "declaration" and parent_kind in {"function", "method"}:
+                        emit_parent = namespace_parent
+                        emit_parent_kind = "namespace" if namespace_parent else ""
+                    if proto.override or proto.is_global:
+                        qualified, proto_kind = _compose_and_classify(
+                            namespace_parent,
+                            proto.override,
+                            proto.is_global,
+                            proto.name,
+                            namespace_paths,
+                            class_paths,
+                        )
+                    else:
+                        qualified = emit_parent + "." + proto.name if emit_parent else proto.name
+                        proto_kind = "method" if emit_parent_kind == "class" else "function"
+                    key = _dedup_key(proto, qualified, proto_kind, data)
+                    pending.append(
+                        (
+                            symbol(
+                                proto.name,
+                                qualified,
+                                proto_kind,
+                                node.start_point.row + 1,
+                                node.end_point.row + 1,
+                                _signature_text(node, data),
+                                confidence=result.confidence,
+                            ),
+                            key,
+                            True,
+                        )
+                    )
+                skip_generic = True
+            elif node.type in {
+                "variable_declarator",
+                "field_definition",
+                "public_field_definition",
+                "pair",
+            }:
+                binding = _binding_symbol(node, data)
+                if binding is not None:
+                    kind, name = binding
+                    binding_locked = True
+            elif node.type == "singleton_method" and name:
+                ruby_override = _singleton_qualified(node, parent, name, data)
+            emitted_qualified = None
+            if not skip_generic and kind and name:
+                if node.type == "singleton_method" and ruby_override:
+                    qualified = ruby_override
+                elif ruby_override:
+                    if parent and (
+                        ruby_override == parent or ruby_override.startswith(parent + ".")
+                    ):
+                        qualified = ruby_override
+                    elif parent:
+                        qualified = parent + "." + ruby_override
+                    else:
+                        qualified = ruby_override
+                elif override or is_global:
+                    qualified, kind = _compose_and_classify(
+                        namespace_parent, override, is_global, name, namespace_paths, class_paths
+                    )
+                else:
+                    qualified = parent + "." + name if parent else name
+                    if (
+                        not binding_locked
+                        and kind == "function"
+                        and parent_kind in {"class", "interface"}
+                    ):
                         kind = "method"
-            if kind and name:
-                qualified = qualified_override or (parent + "." + name if parent else name)
-                signature = (
-                    data[node.start_byte : min(node.end_byte, node.start_byte + 300)]
-                    .decode("utf-8", errors="replace")
-                    .split("\n")[0]
-                )
-                result.symbols.append(
-                    symbol(
-                        name,
-                        qualified,
-                        kind,
-                        node.start_point.row + 1,
-                        node.end_point.row + 1,
-                        signature,
-                        confidence=result.confidence,
+                key = _dedup_key(resolved, qualified, kind, data) if resolved is not None else None
+                pending.append(
+                    (
+                        symbol(
+                            name,
+                            qualified,
+                            kind,
+                            node.start_point.row + 1,
+                            node.end_point.row + 1,
+                            _signature_text(node, data),
+                            confidence=result.confidence,
+                        ),
+                        key,
+                        False,
                     )
                 )
-                parent = qualified
-                parent_kind = kind
-            stack.extend((child, parent, parent_kind) for child in reversed(node.named_children))
+                emitted_qualified = qualified
+            child_parent, child_parent_kind = parent, parent_kind
+            child_ns, child_scope = namespace_parent, scope_kind
+            if emitted_qualified is not None:
+                child_parent = emitted_qualified
+                child_parent_kind = kind
+            elif node.type == "namespace_definition":
+                segments = _namespace_segments(node, data)
+                child_ns = ".".join([seg for seg in [namespace_parent, *segments] if seg])
+                child_parent = child_ns
+                child_parent_kind = "namespace" if child_ns else ""
+                child_scope = "namespace"
+            elif node.type == "impl_item":
+                base = _rust_impl_type_name(node.child_by_field_name("type"), data)
+                if base:
+                    if parent and (base == parent or base.startswith(parent + ".")):
+                        child_parent = base
+                    elif parent:
+                        child_parent = parent + "." + base
+                    else:
+                        child_parent = base
+                    child_parent_kind = "class"
+                    child_scope = "impl"
+            elif node.type == "foreign_mod_item":
+                child_scope = "foreign"
+            elif node.type == "friend_declaration":
+                child_parent = namespace_parent
+                child_parent_kind = "namespace" if namespace_parent else ""
+                child_scope = "friend"
+            stack.extend(
+                (child, child_parent, child_parent_kind, node, child_ns, child_scope)
+                for child in reversed(node.named_children)
+            )
+        result.symbols = _collapse_duplicate_symbols(_apply_prototype_dedup(pending))
         return True
-    except (LookupError, ValueError, RuntimeError, OSError) as exc:
+    except (LookupError, ValueError, RuntimeError, OSError, MemoryError) as exc:
         result.errors.append(f"Tree-sitter unavailable for {language}: {type(exc).__name__}")
         return False
 
