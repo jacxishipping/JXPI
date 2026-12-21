@@ -2,6 +2,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from jxpi.architecture import Architecture
@@ -309,12 +310,12 @@ def test_cpp_treesitter_nested_qualified_and_declarator_forms():
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi3():
+def test_parser_revision_is_jxpi4():
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("c")
-    assert revision.startswith("jxpi-3;"), revision
-    assert "jxpi-2" not in revision
+    assert revision.startswith("jxpi-4;"), revision
+    assert "jxpi-3" not in revision
 
 
 def test_rescan_reparses_when_parser_revision_changes(db, project):
@@ -328,22 +329,22 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
     )
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT id,parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-3"), file_row
+    assert file_row["parser_version"].startswith("jxpi-4"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
     )
     assert color_rows, "Color enum symbol missing after first scan"
-    # Simulate a pre-run-006 index: stale revision, symbols from the old
+    # Simulate a pre-run-007 index: stale revision, symbols from the old
     # parser removed, content hash untouched.
     with db.connect() as conn:
         conn.execute(
-            "UPDATE files SET parser_version='jxpi-2;simulated-pre-run006' WHERE path='colors.cpp'"
+            "UPDATE files SET parser_version='jxpi-3;simulated-pre-run007' WHERE path='colors.cpp'"
         )
         conn.execute("DELETE FROM symbols WHERE file_id=?", (file_row["id"],))
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-3"), file_row
+    assert file_row["parser_version"].startswith("jxpi-4"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -610,7 +611,8 @@ def test_js_class_fields_arrow_and_function():
     assert ("f", "C.f", "method") in symbols
     assert ("g", "C.g", "method") in symbols
     assert ("s", "C.s", "method") in symbols
-    assert all(s[0] != "h" for s in symbols)
+    # run-007 G4: plain (non-function) fields emit as kind "field".
+    assert ("h", "C.h", "field") in symbols
 
 
 def test_ts_class_fields_static_readonly_private():
@@ -630,15 +632,28 @@ def test_js_private_field_arrow_verbatim():
 
 def test_js_string_and_computed_fields_skipped():
     symbols = _tree_sitter_symbols(
-        "class C {\n  'str' = () => 1;\n  ['comp'] = () => 2;\n  ok = () => 3;\n}\n",
+        "class C {\n"
+        "  'str' = () => 1;\n"
+        "  ['comp'] = () => 2;\n"
+        "  ok = () => 3;\n"
+        "  'plainStr' = 1;\n"
+        "  ['plainComp'] = 2;\n"
+        "  plainOk = 3;\n"
+        "}\n",
         "javascript",
     )
     assert ("ok", "C.ok", "method") in symbols
-    assert {s[0] for s in symbols} == {"C", "ok"}
+    # run-007 G4: the name gate applies to plain fields too; a plain
+    # identifier-named field emits as kind "field".
+    assert ("plainOk", "C.plainOk", "field") in symbols
+    assert {s[0] for s in symbols} == {"C", "ok", "plainOk"}
 
 
-def test_ts_type_only_fields_emit_nothing():
-    symbols = _tree_sitter_symbols(
+def test_ts_type_only_and_declare_fields_emit_as_fields():
+    # run-007 G4 (B9): declare/type-only fields are declaration surface and
+    # emit as kind "field"; function-typed fields without a value are
+    # fields, not methods. Flips test_ts_type_only_fields_emit_nothing.
+    symbols = _tree_sitter_symbol_list(
         "declare class D {\n"
         "  f: () => void;\n"
         "}\n"
@@ -649,8 +664,12 @@ def test_ts_type_only_fields_emit_nothing():
         "}\n",
         "typescript",
     )
-    assert ("real", "C.real", "method") in symbols
-    assert {s[0] for s in symbols} == {"D", "C", "real"}
+    symbol_set = {(s[0], s[1], s[2]) for s in symbols}
+    assert ("f", "D.f", "field") in symbol_set
+    assert ("g", "C.g", "field") in symbol_set
+    assert ("h", "C.h", "field") in symbol_set
+    assert ("real", "C.real", "method") in symbol_set
+    assert [s for s in symbols if s[1] == "C.real"] == [("real", "C.real", "method", 7)]
 
 
 def test_js_object_pair_arrows():
@@ -666,22 +685,45 @@ def test_js_object_pair_arrows():
 
 def test_ts_abstract_class_signature_and_field():
     symbols = _tree_sitter_symbols(
-        "abstract class C {\n  abstract m(): void;\n  f = () => 1;\n  g: () => void;\n}\n",
+        "abstract class C {\n"
+        "  abstract m(): void;\n"
+        "  abstract a: number;\n"
+        "  f = () => 1;\n"
+        "  g: () => void;\n"
+        "}\n",
         "typescript",
     )
     assert ("C", "C", "class") in symbols
     assert ("m", "C.m", "method") in symbols
     assert ("f", "C.f", "method") in symbols
-    assert all(s[0] != "g" for s in symbols)
+    # run-007 G4 (B9): abstract and type-only fields emit as fields, the
+    # exact analogue of abstract method signatures.
+    assert ("a", "C.a", "field") in symbols
+    assert ("g", "C.g", "field") in symbols
 
 
-def test_ts_interface_method_signature():
+def test_ts_interface_property_signatures_are_fields():
+    # run-007 G4 (B9 extension): property_signature is interface API
+    # surface, emitted as kind "field" (function-typed ones included).
+    # Flips test_ts_interface_method_signature.
     symbols = _tree_sitter_symbols(
-        "interface I {\n  go(): void;\n  f: () => void;\n}\n", "typescript"
+        "interface I {\n"
+        "  readonly a: string;\n"
+        "  b?: number;\n"
+        "  f: () => void;\n"
+        "  'c-d': string;\n"
+        "  [key: string]: unknown;\n"
+        "  go(): void;\n"
+        "}\n",
+        "typescript",
     )
     assert ("I", "I", "interface") in symbols
     assert ("go", "I.go", "method") in symbols
-    assert all(s[0] != "f" for s in symbols)
+    assert ("a", "I.a", "field") in symbols
+    assert ("b", "I.b", "field") in symbols
+    assert ("f", "I.f", "field") in symbols
+    # String-named signatures and index signatures never emit.
+    assert all(s[0] not in {"c-d", "key"} for s in symbols)
 
 
 def test_tsx_arrow_bindings():
@@ -706,12 +748,43 @@ def test_js_for_initializer_binding_not_for_of():
     assert all(s[0] != "g" for s in symbols)
 
 
-def test_js_commonjs_assignment_exports_guard():
-    """Guard (R1 report-only): assignment exports emit nothing, before/after."""
+def test_js_commonjs_assignment_exports():
+    # run-007 G6 (B12): contained CommonJS assignment exports emit
+    # function symbols. Flips test_js_commonjs_assignment_exports_guard.
     symbols = _tree_sitter_symbols(
-        "exports.f = () => 1;\nmodule.exports = function() {};\n", "javascript"
+        "exports.login = (u) => u;\n"
+        "module.exports.run = () => 1;\n"
+        "module.exports.default = () => 2;\n"
+        "exports.gen = function*() {};\n"
+        "exports.asyn = async () => 3;\n"
+        "exports.paren = (() => 4);\n",
+        "javascript",
     )
-    assert symbols == set()
+    assert ("login", "login", "function") in symbols
+    assert ("run", "run", "function") in symbols
+    assert ("default", "default", "function") in symbols
+    assert ("gen", "gen", "function") in symbols
+    assert ("asyn", "asyn", "function") in symbols
+    assert ("paren", "paren", "function") in symbols
+    # Default export: module.exports = fn emits ("exports",
+    # "module.exports", "function").
+    default_symbols = _tree_sitter_symbols("module.exports = function() {};\n", "javascript")
+    assert ("exports", "module.exports", "function") in default_symbols
+    # The emission parents its subtree: nested bindings qualify.
+    nested = _tree_sitter_symbols(
+        "exports.login = (u) => {\n  const inner = () => 1;\n  return inner;\n};\n",
+        "javascript",
+    )
+    assert ("login", "login", "function") in nested
+    assert ("inner", "login.inner", "function") in nested
+    # Repeated assignments to one property at different lines both emit.
+    repeated = _tree_sitter_symbol_list(
+        "exports.login = () => 1;\nexports.login = () => 2;\n", "javascript"
+    )
+    assert [s for s in repeated if s[1] == "login"] == [
+        ("login", "login", "function", 1),
+        ("login", "login", "function", 2),
+    ]
 
 
 # --- F4: Rust impl / trait ----------------------------------------------------
@@ -785,15 +858,21 @@ def test_rust_extern_signature_is_function_trait_is_method():
     assert ("go", "T.go", "method") in symbols
 
 
-def test_rust_mod_not_a_scope_limitation():
-    """Limitation guard: mod m is dropped, but the impl method qualifies."""
+def test_rust_mod_scopes_children():
+    # run-007 G2 (B6): mod_item is a scope parent with kind "module".
+    # Flips test_rust_mod_not_a_scope_limitation.
     symbols = _tree_sitter_symbols(
         "mod m {\n  struct S;\n  impl S {\n    fn run(&self) {}\n  }\n}\n",
         "rust",
     )
-    assert ("S", "S", "class") in symbols
-    assert ("run", "S.run", "method") in symbols
-    assert all(not s[1].startswith("m.") for s in symbols)
+    assert ("m", "m", "module") in symbols
+    assert ("S", "m.S", "class") in symbols
+    # Impl-in-mod composes through the impl scope: m.S.run.
+    assert ("run", "m.S.run", "method") in symbols
+    inner = _tree_sitter_symbols("mod inner {\n  pub fn go() {}\n  pub struct S;\n}\n", "rust")
+    assert ("inner", "inner", "module") in inner
+    assert ("go", "inner.go", "function") in inner
+    assert ("S", "inner.S", "class") in inner
 
 
 def test_rust_sibling_after_impl_stays_unqualified():
@@ -1324,7 +1403,9 @@ def test_cpp_deep_namespace_nesting_is_linear_time():
     symbols = _tree_sitter_symbol_list(text, "cpp")
     elapsed = time.monotonic() - start
     assert elapsed < 5.0, f"namespace pre-scan too slow: {elapsed:.2f}s"
-    expected = ".".join(f"N{i}" for i in range(depth)) + ".deep_fn"
+    # SEC-2 cap: composition keeps the innermost 64 namespace segments
+    # plus the leaf; outermost segments beyond the cap are dropped.
+    expected = ".".join(f"N{i}" for i in range(depth - 64, depth)) + ".deep_fn"
     assert ("deep_fn", expected, "function", depth + 1) in symbols
 
 
@@ -1415,6 +1496,816 @@ def test_ruby_same_line_reopened_module_collapses_to_unique_symbols():
     keys = [(qualified, line) for _n, qualified, _k, line in symbols]
     assert len(keys) == len(set(keys))
     assert [s for s in symbols if s[1] == "M"] == [("M", "M", "module", 1)]
+
+
+# ---------------------------------------------------------------------------
+# run-007 regression tests (t06, tests first; binding design t04 B1-B14).
+# Every test fails on 279f44a unless its docstring marks it a guard; guards
+# pass before and after and pin behaviour the fixes must not change.
+# Flipped run-006 tests (revision, G4 fields, G6 exports, Rust mod) are
+# edited in place above. Tree-sitter tests assert the Tree-sitter path
+# directly and skip cleanly without the pack. Samples are error-free
+# (confidence 0.75) except the G5 linkage/template-instantiation legs,
+# whose grammar shapes carry ERROR nodes (design §6.1/§9) and therefore
+# assert triples without a confidence assertion.
+# ---------------------------------------------------------------------------
+
+
+def _python_symbol_list(text):
+    result = parse(Path("sample.py"), text, "python")
+    assert not result.errors, result.errors
+    return [(s["name"], s["qualified_name"], s["kind"], s["start_line"]) for s in result.symbols]
+
+
+def _tree_sitter_symbol_dicts(text, language):
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    from jxpi.parsers import Parsed, tree_sitter_parse
+
+    result = Parsed()
+    assert tree_sitter_parse(text, language, result)
+    assert result.parser == "tree-sitter"
+    assert result.confidence == 0.75
+    return result.symbols
+
+
+def _tree_sitter_symbols_error_tree(text, language):
+    """Triples for samples whose grammar shape contains ERROR nodes.
+
+    Confidence is 0.4 for these inputs by design (run-007 t02 verdict 6);
+    the assertions are on the emitted triples, not the confidence.
+    """
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    from jxpi.parsers import Parsed, tree_sitter_parse
+
+    result = Parsed()
+    assert tree_sitter_parse(text, language, result)
+    assert result.parser == "tree-sitter"
+    return [(s["name"], s["qualified_name"], s["kind"], s["start_line"]) for s in result.symbols]
+
+
+# --- G1: Python same-line constants + AnnAssign + tuple targets (B1-B3) -----
+
+
+def test_python_same_line_constants_collapse():
+    semi = _python_symbol_list("FOO = 1; FOO = 2\n")
+    assert [s for s in semi if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)]
+    chain = _python_symbol_list("FOO = FOO = 1\n")
+    assert [s for s in chain if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)]
+    class_body = _python_symbol_list("class C:\n    LIMIT = 5; LIMIT = 6\n")
+    assert [s for s in class_body if s[1] == "C.LIMIT"] == [("LIMIT", "C.LIMIT", "constant", 2)]
+    distinct = _python_symbol_list("A = 1; B = 2\n")
+    assert ("A", "A", "constant", 1) in distinct
+    assert ("B", "B", "constant", 1) in distinct
+    two_lines = _python_symbol_list("FOO = 1\nFOO = 2\n")
+    assert [s for s in two_lines if s[1] == "FOO"] == [
+        ("FOO", "FOO", "constant", 1),
+        ("FOO", "FOO", "constant", 2),
+    ]
+
+
+def test_python_annassign_constants():
+    symbols = _python_symbol_list(
+        "FOO: int = 1\n"
+        "BAR: int\n"
+        "foo: int = 3\n"
+        "class C:\n"
+        "    BAZ: int = 2\n"
+        "    def m(self):\n"
+        "        self.QUX: int = 1\n"
+        "ITEMS = [0]\n"
+        "ITEMS[0]: int = 1\n"
+    )
+    symbol_set = {(s[0], s[1], s[2]) for s in symbols}
+    assert ("FOO", "FOO", "constant") in symbol_set
+    # Bare annotations (no value) emit: declared constant surface (B2).
+    assert ("BAR", "BAR", "constant") in symbol_set
+    assert ("BAZ", "C.BAZ", "constant") in symbol_set
+    # Lowercase names and attribute/subscript targets never emit.
+    assert all(s[0] not in {"foo", "QUX"} for s in symbols)
+    assert [s for s in symbols if s[1] == "ITEMS"] == [("ITEMS", "ITEMS", "constant", 8)]
+
+
+def test_python_tuple_list_constants():
+    symbols = _python_symbol_list(
+        "BAR, BAZ = 1, 2\n"
+        "[Q1, Q2] = [1, 2]\n"
+        "(A, (B, C)) = (1, (2, 3))\n"
+        "D, *REST = [1, 2, 3]\n"
+        "(FOO, FOO) = (1, 2)\n"
+        "lower, UPPER = 1, 2\n"
+    )
+    symbol_set = {(s[0], s[1], s[2]) for s in symbols}
+    for name in ("BAR", "BAZ", "Q1", "Q2", "A", "B", "C", "D", "REST", "UPPER"):
+        assert (name, name, "constant") in symbol_set, name
+    # Duplicates inside one unpacking collapse first-wins (B1/B3).
+    assert [s for s in symbols if s[1] == "FOO"] == [("FOO", "FOO", "constant", 5)]
+    assert all(s[0] != "lower" for s in symbols)
+
+
+def test_parse_exit_collapse_invariant():
+    # parse() exit guarantees unique (qualified_name, start_line) on every
+    # path (B1). The Python leg fails on base; the Tree-sitter leg is a
+    # guard (the internal collapse already held it).
+    constructions = [
+        (Path("a.py"), "FOO = 1; FOO = 2\n", "python"),
+        (Path("b.py"), "FOO = FOO = 1\n", "python"),
+        (Path("c.py"), "class C:\n    LIMIT = 5; LIMIT = 6\n", "python"),
+        (Path("d.py"), "(FOO, FOO) = (1, 2)\n", "python"),
+    ]
+    for path, text, language in constructions:
+        result = parse(path, text, language)
+        keys = [(s["qualified_name"], s["start_line"]) for s in result.symbols]
+        assert len(keys) == len(set(keys)), (path, keys)
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    ts_result = parse(Path("e.cpp"), "struct S { void m(); void m(int); };\n", "cpp")
+    assert ts_result.parser == "tree-sitter"
+    keys = [(s["qualified_name"], s["start_line"]) for s in ts_result.symbols]
+    assert len(keys) == len(set(keys))
+
+
+def test_indexer_scan_python_same_line_constants_does_not_crash(db, project):
+    root = Path(project["root"])
+    (root / "crash.py").write_text(
+        "FOO = 1; FOO = 2\nFOO = FOO = 3\nclass C:\n    LIMIT = 5; LIMIT = 6\n",
+        encoding="utf-8",
+    )
+    (root / "good.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    result = Indexer(db).scan(project["id"], embeddings=False)
+    assert result["errors"] == 0, result
+    rows = db.rows(
+        "SELECT s.qualified_name,s.start_line FROM symbols s JOIN files f ON f.id=s.file_id "
+        "WHERE f.path='crash.py'"
+    )
+    keys = [(r["qualified_name"], r["start_line"]) for r in rows]
+    assert len(keys) == len(set(keys))
+    assert [r["qualified_name"] for r in rows].count("FOO") == 2  # lines 1 and 2
+    assert [r["qualified_name"] for r in rows].count("C.LIMIT") == 1
+    assert db.rows(
+        "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
+        "WHERE f.path='good.py' AND s.name='helper'"
+    ), "other files must still be indexed"
+
+
+# --- G2: Rust mod scope + associated items (B6) -------------------------------
+
+
+def test_rust_mod_file_nested_and_sibling():
+    symbols = _tree_sitter_symbols(
+        "mod outer;\n"
+        "mod a {\n"
+        "  pub mod b {\n"
+        "    pub fn f() {}\n"
+        "  }\n"
+        "}\n"
+        "pub(crate) mod y {\n"
+        "  pub fn g() {}\n"
+        "}\n"
+        "mod empty {}\n"
+        "fn after() {}\n"
+        "fn outer_fn() {\n"
+        "  mod inner {\n"
+        "    pub fn f() {}\n"
+        "  }\n"
+        "}\n",
+        "rust",
+    )
+    # File modules emit the module symbol from the name field alone.
+    assert ("outer", "outer", "module") in symbols
+    assert ("empty", "empty", "module") in symbols
+    # Nested mods compose.
+    assert ("a", "a", "module") in symbols
+    assert ("b", "a.b", "module") in symbols
+    assert ("f", "a.b.f", "function") in symbols
+    # Free functions inside a mod stay functions, not methods.
+    assert ("y", "y", "module") in symbols
+    assert ("g", "y.g", "function") in symbols
+    assert ("g", "y.g", "method") not in symbols
+    # Sibling after a mod stays unqualified.
+    assert ("after", "after", "function") in symbols
+    # Fn-local mods qualify lexically.
+    assert ("outer_fn", "outer_fn", "function") in symbols
+    assert ("inner", "outer_fn.inner", "module") in symbols
+    assert ("f", "outer_fn.inner.f", "function") in symbols
+
+
+def test_rust_associated_types_and_consts():
+    symbols = _tree_sitter_symbols(
+        "trait Tr {\n"
+        "  type Item;\n"
+        "  type WithDef = u32;\n"
+        "  type Bounded: Clone;\n"
+        "  type Gen<T>;\n"
+        "  const N: u32;\n"
+        "  const M: u32 = 3;\n"
+        "}\n"
+        "struct S;\n"
+        "impl S {\n"
+        "  type X = u32;\n"
+        "  const Y: u32 = 1;\n"
+        "}\n"
+        "struct MyBox<T>(T);\n"
+        "impl<T> MyBox<T> {\n"
+        "  const Z: u32 = 2;\n"
+        "}\n"
+        "impl Tr for MyBox<u32> {\n"
+        "  type Item = u32;\n"
+        "  const N: u32 = 4;\n"
+        "}\n",
+        "rust",
+    )
+    assert ("Tr", "Tr", "interface") in symbols
+    assert ("Item", "Tr.Item", "type") in symbols
+    assert ("WithDef", "Tr.WithDef", "type") in symbols
+    assert ("Bounded", "Tr.Bounded", "type") in symbols
+    assert ("Gen", "Tr.Gen", "type") in symbols
+    assert ("N", "Tr.N", "constant") in symbols
+    assert ("M", "Tr.M", "constant") in symbols
+    assert ("X", "S.X", "type") in symbols
+    assert ("Y", "S.Y", "constant") in symbols
+    assert ("Z", "MyBox.Z", "constant") in symbols
+    # Trait impls qualify associated items by self type.
+    assert ("Item", "MyBox.Item", "type") in symbols
+    assert ("N", "MyBox.N", "constant") in symbols
+
+
+def test_rust_associated_gate_excludes_non_trait_impl():
+    """Guard: the B6 gate is strict; top-level/mod/fn-local consts and
+    type aliases (and statics) emit nothing, before and after."""
+    symbols = _tree_sitter_symbols(
+        "const TOP: u32 = 1;\n"
+        "type Alias = u32;\n"
+        "static STAT: u32 = 1;\n"
+        "fn f() {\n"
+        "  const LOCAL: u32 = 1;\n"
+        "  type LocalAlias = u32;\n"
+        "}\n"
+        "mod m {\n"
+        "  pub const INMOD: u32 = 1;\n"
+        "  pub type InMod = u32;\n"
+        "}\n",
+        "rust",
+    )
+    assert ("f", "f", "function") in symbols
+    excluded = {"TOP", "Alias", "STAT", "LOCAL", "LocalAlias", "INMOD", "InMod"}
+    assert all(s[0] not in excluded for s in symbols)
+
+
+def test_rust_module_consumer_search(db, project):
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    root = Path(project["root"])
+    (root / "lib.rs").write_text(
+        "mod m {\n  pub struct S;\n  impl S {\n    pub fn run(&self) {}\n  }\n}\n",
+        encoding="utf-8",
+    )
+    Indexer(db).scan(project["id"], embeddings=False)
+    defs = tool_definitions(Service(db.settings))
+    class_model, class_fn, _, _ = defs["get_class"]
+    classes = class_fn(class_model(repository=project["id"], symbol="m", limit=50, offset=0))
+    # get_class is kind-filtered: the module m must not appear; m.S does.
+    assert [c["qualified_name"] for c in classes] == ["m.S"]
+    assert all(c["kind"] == "class" for c in classes)
+    search_model, search_fn, _, _ = defs["search_symbols"]
+    found = search_fn(search_model(query="m", repository=project["id"], limit=50, offset=0))
+    assert any(r["name"] == "m" and r["kind"] == "module" for r in found), found
+
+
+# --- run-007 SEC-2/SEC-3: qualified-name caps + stack-carried gate ------------
+
+
+def _nested_mods_source(depth, leaf="fn leaf() {}", consts=False):
+    parts = []
+    for i in range(depth):
+        parts.append(f"mod m{i} {{")
+        if consts:
+            parts.append(f"const C{i}: u32 = {i};")
+    parts.append(leaf)
+    parts.append("}" * depth)
+    return "".join(parts)
+
+
+def _parse_rust_symbols(source):
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    result = parse(Path("deep.rs"), source, "rust")
+    assert result.parser == "tree-sitter"
+    return result.symbols
+
+
+def test_qualified_name_cap_boundary():
+    # SEC-2: 64 ancestors are preserved exactly; the 65th ancestor
+    # pushes the outermost segment out (innermost 64 + leaf kept).
+    symbols64 = _tree_sitter_symbols(_nested_mods_source(64), "rust")
+    expected64 = ".".join([f"m{i}" for i in range(64)] + ["leaf"])
+    assert ("leaf", expected64, "function") in symbols64
+    symbols65 = _tree_sitter_symbols(_nested_mods_source(65), "rust")
+    expected65 = ".".join([f"m{i}" for i in range(1, 65)] + ["leaf"])
+    assert ("leaf", expected65, "function") in symbols65
+    # The innermost mod itself still has only 64 ancestors: unchanged.
+    innermost_mod = ".".join(f"m{i}" for i in range(65))
+    assert ("m64", innermost_mod, "module") in symbols65
+
+
+def test_qualified_name_cap_bounds_deep_nesting():
+    # SEC-2: 2000 nested mods previously produced ~10MB of qualified
+    # names (quadratic); every name is now <=1024 chars and the total
+    # is linear in the symbol count.
+    started = time.monotonic()
+    symbols = _parse_rust_symbols(_nested_mods_source(2000))
+    elapsed = time.monotonic() - started
+    assert len(symbols) == 2001
+    assert all(len(s["qualified_name"]) <= 1024 for s in symbols)
+    assert sum(len(s["qualified_name"]) for s in symbols) <= 2001 * 1024
+    leaf = [s for s in symbols if s["name"] == "leaf"]
+    assert len(leaf) == 1
+    assert leaf[0]["qualified_name"] == ".".join(
+        [f"m{i}" for i in range(2000 - 64, 2000)] + ["leaf"]
+    )
+    assert elapsed < 10, f"deep mod parse took {elapsed:.2f}s"
+
+
+def test_qualified_name_length_cap():
+    # SEC-2 length cap: 30 mods with 100-char names compose to ~3034
+    # chars at only 31 segments; leftmost segments drop until the
+    # name fits 1024, and the leaf segment is never dropped.
+    names = [f"m{i:03d}" + "x" * 96 for i in range(30)]
+    source = "".join(f"mod {name} {{" for name in names) + "fn leaf() {}" + "}" * 30
+    symbols = _parse_rust_symbols(source)
+    leaf = [s for s in symbols if s["name"] == "leaf"][0]
+    assert leaf["qualified_name"] == ".".join(names[20:] + ["leaf"])
+    assert len(leaf["qualified_name"]) <= 1024
+    # A single segment longer than the cap is truncated to fit.
+    long_name = "a" * 2000
+    symbols = _parse_rust_symbols(f"fn {long_name}() {{}}")
+    assert symbols[0]["qualified_name"] == "a" * 1024
+
+
+def test_rust_associated_gate_deep_nesting_is_linear():
+    # SEC-3: the associated-item gate reads stack-carried parent types,
+    # so 5000 gate-checked consts at depth stay linear (the node.parent
+    # version is quadratic: 47s at 10k on the audit VM).
+    started = time.monotonic()
+    symbols = _parse_rust_symbols(_nested_mods_source(5000, consts=True))
+    elapsed = time.monotonic() - started
+    assert elapsed < 5, f"deep const-gate parse took {elapsed:.2f}s"
+    # Mod-level consts are still gate-excluded at any depth.
+    assert all(s["kind"] != "constant" for s in symbols)
+    # And the gate still admits trait items at depth, with capped names.
+    symbols = _parse_rust_symbols(
+        _nested_mods_source(200, leaf="trait Tr { const N: u32 = 1; type Item; }")
+    )
+    prefix = ".".join([f"m{i}" for i in range(200 - 63, 200)] + ["Tr"])
+    triples = {(s["name"], s["qualified_name"], s["kind"]) for s in symbols}
+    assert ("N", prefix + ".N", "constant") in triples
+    assert ("Item", prefix + ".Item", "type") in triples
+
+
+def test_commonjs_assignment_chain_deep_nesting_is_linear():
+    # SEC-4: the G6 gate reads stack-carried parent/grandparent types,
+    # so a 20000-deep assignment chain stays linear (the node.parent
+    # version is quadratic: ~27s at this size on the audit VM).
+    # Design-correct output for small chains: a chained assignment
+    # emits nothing (the outer RHS is an assignment, not a function
+    # value; inner assignments are not program children), while a
+    # plain top-level export still emits.
+    chained = _tree_sitter_symbols("exports.run = exports.other = () => 1;\n", "javascript")
+    assert chained == set()
+    top_level = _tree_sitter_symbols("exports.x = () => 1;\n", "javascript")
+    assert ("x", "x", "function") in top_level
+    started = time.monotonic()
+    result = parse(Path("chain.js"), "a" + " = b" * 20000 + " = () => {};", "javascript")
+    elapsed = time.monotonic() - started
+    assert result.parser == "tree-sitter"
+    assert result.symbols == []
+    assert elapsed < 5, f"deep assignment-chain parse took {elapsed:.2f}s"
+
+
+def test_ts_object_type_deep_nesting_is_linear():
+    # SEC-5: the property_signature field gate reads the stack-carried
+    # parent type, so 10000 nested object types stay linear (the
+    # node.parent version is quadratic: ~18s at this size).
+    # Gate semantics unchanged: object_type members never emit fields;
+    # interface_body members do, including function/object-typed ones,
+    # but their nested object_type members do not.
+    obj_symbols = _tree_sitter_symbols("type T = { a: { b: string } };\n", "typescript")
+    assert obj_symbols == {("T", "T", "type")}
+    iface_symbols = _tree_sitter_symbols(
+        "interface I { a: string; b: { c: number } }\n", "typescript"
+    )
+    assert ("a", "I.a", "field") in iface_symbols
+    assert ("b", "I.b", "field") in iface_symbols
+    assert all(s[0] != "c" for s in iface_symbols)
+    source = "type T = " + "{ a: " * 10000 + "string" + " }" * 10000 + ";"
+    started = time.monotonic()
+    result = parse(Path("obj.ts"), source, "typescript")
+    elapsed = time.monotonic() - started
+    assert result.parser == "tree-sitter"
+    assert [(s["name"], s["qualified_name"], s["kind"]) for s in result.symbols] == [
+        ("T", "T", "type")
+    ]
+    assert elapsed < 5, f"deep object-type parse took {elapsed:.2f}s"
+
+
+def test_ts_parameter_property_deep_nesting_is_linear():
+    # SEC-5: the parameter-property gate reads a stack-carried
+    # constructor-parameters flag, so 5000 nested constructor-bearing
+    # classes stay linear (the node.parent version is quadratic:
+    # ~10s at this size). Field emission at shallow depth is exact.
+    def nested_source(depth):
+        parts = [
+            f"function f{i}() {{ class C{i} {{ constructor(private x: number) {{}} }}"
+            for i in range(depth)
+        ]
+        parts.append("}" * depth)
+        return "\n".join(parts)
+
+    shallow = _tree_sitter_symbols(nested_source(3), "typescript")
+    assert ("x", "f0.C0.x", "field") in shallow
+    assert ("x", "f0.f1.C1.x", "field") in shallow
+    assert ("x", "f0.f1.f2.C2.x", "field") in shallow
+    started = time.monotonic()
+    result = parse(Path("nest.ts"), nested_source(5000), "typescript")
+    elapsed = time.monotonic() - started
+    assert result.parser == "tree-sitter"
+    fields = [s for s in result.symbols if s["kind"] == "field"]
+    assert len(fields) == 5000
+    assert fields[0]["qualified_name"] == "f0.C0.x"
+    assert fields[-1]["qualified_name"].endswith(".C4999.x")
+    assert all(len(s["qualified_name"]) <= 1024 for s in fields)
+    assert elapsed < 5, f"deep parameter-property parse took {elapsed:.2f}s"
+
+
+# --- G3: Go receiver qualification (B7) ---------------------------------------
+
+
+def test_go_receiver_qualification():
+    symbols = _tree_sitter_symbols(
+        "package main\n"
+        "\n"
+        "type S struct{}\n"
+        "\n"
+        "func (s S) Run() {}\n"
+        "func (s *S) Stop() {}\n"
+        "func main() {}\n",
+        "go",
+    )
+    assert ("S", "S", "type") in symbols
+    assert ("Run", "S.Run", "method") in symbols
+    assert ("Stop", "S.Stop", "method") in symbols
+    assert ("main", "main", "function") in symbols
+
+
+def test_go_generic_receivers():
+    symbols = _tree_sitter_symbols(
+        "package main\n"
+        "\n"
+        "type S[T any] struct{}\n"
+        "type Pair[K, V any] struct{}\n"
+        "\n"
+        "func (s S[T]) Run() {}\n"
+        "func (s *S[T]) Stop() {}\n"
+        "func (p Pair[K, V]) Get() {}\n"
+        "func (S[T]) NoName() {}\n"
+        "func (p *Pair[K, V]) PtrPair() {}\n",
+        "go",
+    )
+    assert ("Run", "S.Run", "method") in symbols
+    assert ("Stop", "S.Stop", "method") in symbols
+    assert ("Get", "Pair.Get", "method") in symbols
+    assert ("NoName", "S.NoName", "method") in symbols
+    assert ("PtrPair", "Pair.PtrPair", "method") in symbols
+
+
+def test_go_qualified_receiver_drops_package():
+    symbols = _tree_sitter_symbols(
+        "package main\n\nfunc (s pkg.S[T]) Qual() {}\nfunc (s *pkg.S) QualPtr() {}\n",
+        "go",
+    )
+    assert ("Qual", "S.Qual", "method") in symbols
+    assert ("QualPtr", "S.QualPtr", "method") in symbols
+    assert all(not s[1].startswith("pkg.") for s in symbols)
+
+
+def test_go_unresolvable_receiver_stays_bare():
+    """Guard: an unresolvable receiver emits the bare method name,
+    never a guessed qualified name, before and after (B7 fail-closed)."""
+    symbols = _tree_sitter_symbols(
+        "package main\n\nfunc (s []int) Run() {}\nfunc (s map[string]int) Get() {}\n",
+        "go",
+    )
+    assert ("Run", "Run", "method") in symbols
+    assert ("Get", "Get", "method") in symbols
+
+
+# --- G4: TS parameter properties + class fields (B8, B9) ----------------------
+
+
+def test_js_plain_fields_and_private():
+    symbols = _tree_sitter_symbols(
+        "class C {\n  x;\n  #priv = 1;\n  static y = 2;\n}\n", "javascript"
+    )
+    assert symbols == {
+        ("C", "C", "class"),
+        ("x", "C.x", "field"),
+        ("#priv", "C.#priv", "field"),
+        ("y", "C.y", "field"),
+    }
+
+
+def test_ts_plain_fields_modifiers():
+    symbols = _tree_sitter_symbols(
+        "class C {\n"
+        "  static s = 1;\n"
+        "  readonly r = 2;\n"
+        "  private p = 3;\n"
+        "  protected q = 4;\n"
+        "  public u = 5;\n"
+        "  override o = 6;\n"
+        "  accessor a = 7;\n"
+        "  x!: number;\n"
+        "  n: number;\n"
+        "  #priv = 8;\n"
+        "  static #sp = 9;\n"
+        "}\n",
+        "typescript",
+    )
+    for name in ("s", "r", "p", "q", "u", "o", "a", "x", "n"):
+        assert (name, f"C.{name}", "field") in symbols, name
+    assert ("#priv", "C.#priv", "field") in symbols
+    assert ("#sp", "C.#sp", "field") in symbols
+    # Signatures record modifiers via the existing first-line rule.
+    dicts = _tree_sitter_symbol_dicts(
+        "class C {\n  static s = 1;\n  private p = 3;\n}\n", "typescript"
+    )
+    by_name = {s["name"]: s for s in dicts}
+    assert "static" in by_name["s"]["signature"]
+    assert "private" in by_name["p"]["signature"]
+
+
+def test_ts_parameter_properties():
+    text = (
+        "class C {\n"
+        "  constructor(\n"
+        "    private name: string,\n"
+        "    public readonly id: number,\n"
+        "    protected opt?: boolean,\n"
+        "    readonly y: number,\n"
+        "    private x = 1,\n"
+        "    protected override z: number,\n"
+        "    plain: string,\n"
+        "    ...rest: string[]\n"
+        "  ) {}\n"
+        "  method(private bad: string) {}\n"
+        "}\n"
+        "function free(private nope: string) {}\n"
+        "interface I {\n"
+        "  new (private cp: string): C;\n"
+        "}\n"
+    )
+    symbols = _tree_sitter_symbol_list(text, "typescript")
+    symbol_set = {(s[0], s[1], s[2]) for s in symbols}
+    for name in ("name", "id", "opt", "y", "x", "z"):
+        assert (name, f"C.{name}", "field") in symbol_set, name
+    # Multiline constructor: the field sits on its parameter's line.
+    assert ("name", "C.name", "field", 3) in symbols
+    # Plain/rest parameters and non-constructor modifiers never emit.
+    assert all(s[0] not in {"plain", "rest", "bad", "nope", "cp"} for s in symbols)
+    # Signatures carry the modifiers.
+    dicts = _tree_sitter_symbol_dicts(text, "typescript")
+    by_name = {s["name"]: s for s in dicts}
+    assert "private" in by_name["name"]["signature"]
+    assert "public readonly" in by_name["id"]["signature"]
+    assert "readonly" in by_name["y"]["signature"]
+    # Destructured parameter patterns never emit (identifier gate).
+    destructured = _tree_sitter_symbols(
+        "class C {\n  constructor(private {a}: {a: string}) {}\n}\n", "typescript"
+    )
+    assert all(s[0] != "a" for s in destructured)
+
+
+def test_ts_function_valued_field_not_double_emitted():
+    symbols = _tree_sitter_symbol_list(
+        "class C {\n  fnField = () => 1;\n  parenField = (() => 2);\n  plainField = 5;\n}\n",
+        "typescript",
+    )
+    # Exactly one symbol per field node: function-valued fields stay
+    # methods (no field+method pair), plain fields are fields.
+    assert [s for s in symbols if s[1] == "C.fnField"] == [("fnField", "C.fnField", "method", 2)]
+    assert [s for s in symbols if s[1] == "C.parenField"] == [
+        ("parenField", "C.parenField", "method", 3)
+    ]
+    assert [s for s in symbols if s[1] == "C.plainField"] == [
+        ("plainField", "C.plainField", "field", 4)
+    ]
+
+
+# --- G5: specifier gate + forward/def dedup (B10, B11) ------------------------
+
+
+def test_cpp_class_struct_use_sites_emit_once():
+    symbols = _tree_sitter_symbol_list(
+        "struct S { int x; };\n"
+        "struct S other;\n"
+        "class C { public: int y; };\n"
+        "class C c2;\n"
+        "struct S make() { return other; }\n"
+        "void use(struct S s) {}\n"
+        "struct Outer { struct S inner; };\n",
+        "cpp",
+    )
+    assert symbols == [
+        ("S", "S", "class", 1),
+        ("C", "C", "class", 3),
+        ("make", "make", "function", 5),
+        ("use", "use", "function", 6),
+        ("Outer", "Outer", "class", 7),
+    ]
+
+
+def test_c_struct_use_site_emits_once():
+    symbols = _tree_sitter_symbol_list(
+        "struct S { int x; };\nstruct S other;\nint main() { return 0; }\n", "c"
+    )
+    assert [s for s in symbols if s[0] == "S"] == [("S", "S", "class", 1)]
+    assert ("main", "main", "function", 3) in symbols
+
+
+def test_cpp_forward_and_definition_dedup():
+    symbols = _tree_sitter_symbol_list(
+        "class User;\n"
+        "class User { public: void login() {} };\n"
+        "class Solo;\n"
+        "class Twice;\n"
+        "class Twice;\n"
+        "struct Dup { int a; };\n"
+        "struct Dup { int b; };\n",
+        "cpp",
+    )
+    # Forward + definition: the definition is kept.
+    assert [s for s in symbols if s[1] == "User"] == [("User", "User", "class", 2)]
+    assert ("login", "User.login", "method", 2) in symbols
+    # Forward-only still emits (header API surface).
+    assert [s for s in symbols if s[1] == "Solo"] == [("Solo", "Solo", "class", 3)]
+    # Two forwards: the first is kept.
+    assert [s for s in symbols if s[1] == "Twice"] == [("Twice", "Twice", "class", 4)]
+    # Two body definitions are both kept (fail-safe, B11).
+    assert [s for s in symbols if s[1] == "Dup"] == [
+        ("Dup", "Dup", "class", 6),
+        ("Dup", "Dup", "class", 7),
+    ]
+    # Namespace forwards dedup on the qualified name.
+    nested = _tree_sitter_symbol_list(
+        "namespace N {\n  class User;\n  class User { public: void login() {} };\n}\n",
+        "cpp",
+    )
+    assert [s for s in nested if s[1] == "N.User"] == [("User", "N.User", "class", 3)]
+
+
+def test_cpp_nested_and_qualified_specifier_dedup():
+    symbols = _tree_sitter_symbol_list(
+        "struct S {\n"
+        "  struct Inner;\n"
+        "  struct Inner { int v; };\n"
+        "};\n"
+        "class Outer {\n"
+        "  class Inner;\n"
+        "};\n"
+        "class Outer::Inner { public: int w; };\n",
+        "cpp",
+    )
+    assert ("S", "S", "class", 1) in symbols
+    # Nested forward + nested definition dedup on S.Inner (definition kept).
+    assert [s for s in symbols if s[1] == "S.Inner"] == [("Inner", "S.Inner", "class", 3)]
+    # Nested forward + out-of-line Outer::Inner definition dedup on the
+    # dotted qualified name, leaf name kept (B11 normalization).
+    assert [s for s in symbols if s[1] == "Outer.Inner"] == [("Inner", "Outer.Inner", "class", 8)]
+    assert all("::" not in s[1] for s in symbols)
+
+
+def test_cpp_template_forward_and_definition():
+    symbols = _tree_sitter_symbol_list(
+        "template <typename T>\nclass Box;\ntemplate <typename T>\nclass Box { public: T v; };\n",
+        "cpp",
+    )
+    assert [s for s in symbols if s[1] == "Box"] == [("Box", "Box", "class", 4)]
+    # Explicit instantiation is a use site and adds nothing. Its grammar
+    # shape carries ERROR nodes, so triples are asserted directly.
+    instantiated = _tree_sitter_symbols_error_tree(
+        "template <typename T> class Box { public: T v; };\ntemplate class Box<int>;\n",
+        "cpp",
+    )
+    assert [s for s in instantiated if s[1] == "Box"] == [("Box", "Box", "class", 1)]
+
+
+def test_cpp_linkage_forwards_emit():
+    # extern "C" forwards carry a MISSING declarator; the is_missing
+    # filter (B10) makes the enum/union forwards emit. Grammar shape
+    # contains ERROR nodes: assert triples, not confidence.
+    symbols = _tree_sitter_symbols_error_tree(
+        'extern "C" enum E;\nextern "C" union U;\nextern "C" class C;\nint main() { return 0; }\n',
+        "cpp",
+    )
+    symbol_set = {(s[0], s[1], s[2]) for s in symbols}
+    assert ("E", "E", "enum") in symbol_set
+    assert ("U", "U", "class") in symbol_set
+    assert ("C", "C", "class") in symbol_set
+    assert ("main", "main", "function") in symbol_set
+
+
+def test_cpp_enum_forward_definition_dedup():
+    symbols = _tree_sitter_symbol_list(
+        "enum class Color;\nenum class Color { Red };\nunion U;\nunion U { int i; float f; };\n",
+        "cpp",
+    )
+    assert [s for s in symbols if s[1] == "Color"] == [("Color", "Color", "enum", 2)]
+    assert [s for s in symbols if s[1] == "U"] == [("U", "U", "class", 4)]
+
+
+def test_cpp_specifier_use_site_parents_excluded():
+    symbols = _tree_sitter_symbol_list(
+        "struct S { int x; };\n"
+        "template <typename T> struct Box { T v; };\n"
+        "Box<struct S> b;\n"
+        "void f() { struct S* p = new struct S(); }\n"
+        "typedef struct S SAlias;\n"
+        "void g() { (void)(struct S){1}; }\n",
+        "cpp",
+    )
+    # Template-argument, new-expression, typedef, and cast use sites add
+    # no S symbol (and no function-scoped S).
+    assert [s for s in symbols if s[0] == "S"] == [("S", "S", "class", 1)]
+    assert ("Box", "Box", "class", 2) in symbols
+    assert ("f", "f", "function", 4) in symbols
+    assert ("g", "g", "function", 6) in symbols
+
+
+# --- G6: CommonJS assignment exports, contained (B12) -------------------------
+
+
+def test_js_commonjs_exclusions():
+    """Guard: every out-of-cap shape emits no G6 symbol, before and after."""
+    symbols = _tree_sitter_symbols(
+        "exports['x'] = () => 1;\n"
+        "exports.x.y = () => 1;\n"
+        "module.exports.x.y = () => 1;\n"
+        "(exports).paren = () => 1;\n"
+        "module['exports'].sub = () => 1;\n"
+        "function f() { exports.inner = () => 1; }\n"
+        "if (true) { exports.cond = () => 1; }\n"
+        "{ exports.blocked = () => 1; }\n"
+        "exports.seq = () => 1, exports.seq2 = () => 2;\n"
+        "let a = exports.chained = () => 1;\n"
+        "exports = () => 1;\n"
+        "exports.num = 5;\n"
+        "exports.ref = someFn;\n"
+        "exports.call = makeFn();\n"
+        "this.x = () => 1;\n"
+        "const alias = exports;\n"
+        "alias.via = () => 1;\n"
+        "exports.aug += 1;\n",
+        "javascript",
+    )
+    assert symbols == {("f", "f", "function")}
+
+
+def test_js_commonjs_class_and_object_rhs_no_double():
+    """Guard-adjacent: class/object RHS emit once via their existing
+    paths; G6 adds no duplicate function symbol, before and after."""
+    class_symbols = _tree_sitter_symbol_list("module.exports = class Named {};\n", "javascript")
+    assert [s for s in class_symbols if s[0] == "Named"] == [("Named", "Named", "class", 1)]
+    assert all(s[1] != "module.exports" for s in class_symbols)
+    object_symbols = _tree_sitter_symbol_list(
+        "module.exports = {\n  run() {},\n  login: () => {}\n};\n"
+        "Object.assign(exports, { x: () => {} });\n",
+        "javascript",
+    )
+    assert [s for s in object_symbols if s[1] == "run"] == [("run", "run", "method", 2)]
+    assert [s for s in object_symbols if s[1] == "login"] == [("login", "login", "method", 3)]
+    assert [s for s in object_symbols if s[1] == "x"] == [("x", "x", "method", 5)]
+    assert all(s[2] != "function" for s in object_symbols)
+
+
+def test_ts_commonjs_assignment_exports():
+    symbols = _tree_sitter_symbols(
+        "exports.x = () => 1;\nmodule.exports = function() {};\n", "typescript"
+    )
+    assert ("x", "x", "function") in symbols
+    assert ("exports", "module.exports", "function") in symbols
+    tsx_symbols = _tree_sitter_symbols("exports.y = () => 1;\nconst el = <div/>;\n", "tsx")
+    assert ("y", "y", "function") in tsx_symbols
 
 
 def test_indexer_scan_same_line_overloads_does_not_crash(db, project):

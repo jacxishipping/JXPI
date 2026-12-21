@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -601,6 +602,14 @@ class Indexer:
                     while batch := list(itertools.islice(paths, self.settings.workers * 4)):
                         results = pool.map(lambda p: self._read(root, p, force, existing), batch)
                         with self.db.connect() as conn:
+                            # Open the batch transaction explicitly so the
+                            # per-file SAVEPOINT is always nested (SEC-1):
+                            # with legacy isolation an outermost savepoint's
+                            # RELEASE would commit that file mid-batch and
+                            # break whole-batch atomicity on a later
+                            # unguarded failure.
+                            if not conn.in_transaction:
+                                conn.execute("BEGIN")
                             for path, status, values, parsed in results:
                                 if status == "unchanged":
                                     conn.execute(
@@ -610,26 +619,52 @@ class Indexer:
                                     unchanged += 1
                                 elif status == "changed":
                                     was_new = path not in existing
-                                    self._store(
-                                        conn, repo, job, path, values, parsed, state["revision"]
-                                    )
-                                    if was_new:
-                                        created_hashes.setdefault(values[0], []).append(path)
-                                    changed += 1
-                                    if parsed.status in {"failed", "partial", "unsupported"}:
-                                        if parsed.status == "failed":
-                                            errors += 1
-                                        for error in parsed.errors:
-                                            _insert(
-                                                conn,
-                                                "index_errors",
-                                                dict(
-                                                    job_id=job,
-                                                    path=path,
-                                                    error=error,
-                                                    created_at=now(),
-                                                ),
-                                            )
+                                    conn.execute("SAVEPOINT jxpi_file")
+                                    try:
+                                        self._store(
+                                            conn, repo, job, path, values, parsed, state["revision"]
+                                        )
+                                    except sqlite3.IntegrityError as exc:
+                                        conn.execute("ROLLBACK TO jxpi_file")
+                                        conn.execute("RELEASE jxpi_file")
+                                        # Keep last-good: touch the restored row so the
+                                        # reconciliation sweep does not delete it. The
+                                        # rollback also restores the old cache key, so
+                                        # the next scan retries this file.
+                                        conn.execute(
+                                            "UPDATE files SET seen_job=? WHERE repository_id=? AND path=?",
+                                            (job, repo["id"], path),
+                                        )
+                                        errors += 1
+                                        _insert(
+                                            conn,
+                                            "index_errors",
+                                            dict(
+                                                job_id=job,
+                                                path=path,
+                                                error=f"{type(exc).__name__}: {exc}",
+                                                created_at=now(),
+                                            ),
+                                        )
+                                    else:
+                                        conn.execute("RELEASE jxpi_file")
+                                        if was_new:
+                                            created_hashes.setdefault(values[0], []).append(path)
+                                        changed += 1
+                                        if parsed.status in {"failed", "partial", "unsupported"}:
+                                            if parsed.status == "failed":
+                                                errors += 1
+                                            for error in parsed.errors:
+                                                _insert(
+                                                    conn,
+                                                    "index_errors",
+                                                    dict(
+                                                        job_id=job,
+                                                        path=path,
+                                                        error=error,
+                                                        created_at=now(),
+                                                    ),
+                                                )
                                 else:
                                     errors += 1
                                     # Inaccessible/now-binary/oversized files invalidate old source data.

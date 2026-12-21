@@ -9,7 +9,8 @@ a Linux session on 2026-12-18 at commit
 `bd55dcfa693126d133dbccd5b262dff8b2e16a86`, including a permissions fix made
 during that Linux work, a separate scratch Tree-sitter runtime check the
 same day, and follow-up extraction fixes executed on Linux on 2026-12-19
-(run-005) and 2026-12-21 (run-006, base `dcfd98b`) (see "Linux validation").
+(run-005) and 2026-12-21 (run-006, base `dcfd98b`; run-007, base `279f44a`)
+(see "Linux validation").
 
 ## Environment (Windows, original session)
 
@@ -273,8 +274,9 @@ stale-revision path.
   `abstract_method_signature` / `method_signature` as methods
   (`I.go`); function-typed `property_signature` stays
   unmapped. CommonJS assignment exports
-  (`exports.f = () => {}`) remain unmapped (see Known
-  limitations); the object-literal form
+  (`exports.f = () => {}`) remained unmapped at run-006;
+  the contained assignment form is addressed by the
+  run-007 change below. The object-literal form
   (`module.exports = { g: () => 1 }`) extracts via `pair`.
 - **Rust impls and traits (F4).** `impl_item` is a
   non-emitting parent scope, so impl methods qualify and
@@ -348,6 +350,229 @@ stale-revision path.
   integrity ok. No regression beyond run-to-run noise on this
   synthetic workload; not a monorepo claim.
 
+### Python crash fix, qualification, specifier gate, CommonJS and Watchdog verification (2026-12-21, run-007)
+
+The bounded limitations listed at the end of the run-006
+section above that are fixable locally (G1–G6) are
+addressed in the accompanying change, and the Watchdog
+live `Observer` path is verified (V1). Base is merged
+`main` at `279f44a` (PR #2). The parser revision is
+bumped to `jxpi-4`, so the first rescan of an existing
+index reparses every file once and picks up the new
+symbols; a rescan-invalidation test proves the
+stale-revision path. Regression tests assert the
+Tree-sitter path directly (`tree_sitter_parse()`,
+confidence 0.75) and skip cleanly when the pack is
+absent, except where an error-tree sample is noted.
+
+- **Python same-line crash fixed (G1).** The duplicate
+  collapse (`_collapse_duplicate_symbols`, first-wins on
+  `(qualified_name, start_line)`) now also runs at
+  `parse()` exit, after the `except` block, so every
+  path (Python AST, Tree-sitter, heuristic, partial
+  symbols from a failed parse) guarantees the schema
+  `UNIQUE(file_id, qualified_name, start_line)`
+  invariant; the Tree-sitter-internal call is kept, so
+  prototype definition preference is still resolved
+  before either collapse. Same-line repeated uppercase
+  constants (`FOO = 1; FOO = 2`, `FOO = FOO = 1`,
+  class-body `C.LIMIT`) emit once and scan clean
+  (`errors == 0` at `Indexer.scan` level). The Python
+  visitor also gains `visit_AnnAssign` (uppercase
+  annotated constants, including bare `FOO: int`) and
+  tuple/list/starred target unpacking (`BAR, BAZ = 1, 2`,
+  nested and starred forms), uppercase names only.
+  Defense in depth: the scan loop wraps each changed
+  file's `_store` in a per-file `SAVEPOINT` — a storage
+  `sqlite3.IntegrityError` (that exception only) rolls
+  back to the savepoint, keeps the last-good row
+  (`seen_job` touch, cache key unadvanced so the next
+  scan retries), increments `errors`, and records one
+  `index_errors` row while remaining files continue;
+  `changed`/`created_hashes` accounting is success-only,
+  and an explicit `BEGIN` keeps the savepoint always
+  nested so batch atomicity is preserved. The watcher
+  catch tuple adds `sqlite3.Error`, so a live watch
+  survives storage faults (counted in `failures` and
+  logged, never silent), and its first loop always
+  reconciles regardless of host uptime.
+- **Rust `mod` qualification and associated items (G2).**
+  `mod_item` extracts as kind `module` and parents its
+  subtree: inline mods qualify children (`inner.go`,
+  `inner.S`), nested mods compose (`a.b.f`), file mods
+  (`mod outer;`) and empty mods emit the module symbol,
+  impls in mods compose (`m.S.go`), and free functions
+  in mods stay `function`. Associated types and
+  constants emit only under a strict trait/impl gate
+  (`associated_type`/`type_item` as `type`, `const_item`
+  as `constant`: `Tr.Item`, `Tr.N`, `S.X`, `S.Y`,
+  trait-impl items qualified by self type). Top-level,
+  mod-level, and fn-local `const`/`type`/`static` items
+  stay unemitted (see Known limitations).
+- **Go receiver qualification (G3).** Methods qualify
+  by receiver base type (`S.Run`, `S.Stop`): pointer
+  receivers unwrap, generic receivers strip type
+  arguments (`S[T]` → `S.Run`, `*Pair[K, V]` →
+  `Pair.PtrPair`), unnamed receivers work, and
+  qualified receivers drop the package (`pkg.S` →
+  `S.Qual`, invalid Go, best-effort). Unresolvable
+  receivers fail closed to the bare method name. Kind
+  stays `method`; the emitted method parents its body
+  subtree.
+- **TypeScript parameter properties and class fields
+  (G4).** Plain JS/TS class fields, constructor
+  parameter properties, and interface property
+  signatures emit under the new kind `field`
+  (`C.name`, `C.id`, `C.#priv` verbatim, `I.a`).
+  Parameter properties require an accessibility
+  modifier or `readonly`, an identifier pattern, and an
+  enclosing constructor; multiline constructors place
+  the field on the parameter's line. `declare`,
+  `abstract`, and type-only fields emit as fields, as
+  do function-typed interface signatures (`I.f` as
+  `field`, not `method`); interface signatures are
+  gated to `interface_body` parents, so `object_type`
+  members emit nothing. Function-valued fields keep
+  kind `method` with exactly one emission per field
+  node. String-named and computed names, index
+  signatures, and destructured/rest parameter patterns
+  emit nothing.
+- **Specifier use-site gate and forward/definition
+  dedup (G5).** The body-or-forward gate now covers all
+  four specifiers (`class`/`struct`/`enum`/`union`)
+  with a missing-declarator filter: definitions emit
+  from any parent, standalone forwards emit, and
+  elaborated use sites (declarator-bearing declarations,
+  parameters, return types, field types, template
+  arguments, `new`, typedefs) emit no duplicate — so
+  `struct S { … }; struct S other;` and
+  `void f(struct S* s)` each yield `S` once. The filter
+  also fixes linkage forwards: `extern "C" enum E;`,
+  `union U;`, and `class C;` now emit (that sample
+  parses at confidence 0.4 under the pinned grammar;
+  triples are asserted without a confidence claim).
+  Forward-vs-definition dedup groups specifiers by
+  `(qualified_name, kind)`: a body definition drops
+  forwards, two body definitions both survive
+  fail-safe, and a forwards-only group keeps the first
+  forward. Qualified specifier names normalise
+  (`class Outer::Inner { … };` → `Outer.Inner`, name
+  `Inner`), including in the scope pre-scan.
+- **Contained CommonJS assignment exports (G6).**
+  Top-level assignments (a `program`-child
+  `expression_statement` only) rooted at `exports` or
+  `module.exports` with identifier properties and a
+  function-valued right-hand side extract as functions:
+  `exports.login = …` → `login`,
+  `module.exports.run = …` → `run`, and the default
+  export `module.exports = function() {}` →
+  `("exports", "module.exports", "function")`. Nested
+  bindings in the export body qualify under it
+  (`login.inner`). Deep chains, subscript/computed
+  left-hand sides, nested-scope, chained, and sequence
+  assignments, non-function and class right-hand sides,
+  and bare `exports = …` emit no CommonJS symbol (class
+  and object right-hand sides keep their existing
+  single emission). The gate is limited to the
+  JavaScript/TypeScript/TSX language strings.
+- **Watchdog live `Observer` verified (V1).**
+  `test_watcher_live_observer_create_modify_delete`
+  runs `watch()` with the real Observer
+  (`reconciliation_seconds = 3600`, debounce 0.25 s)
+  and asserts create, modify, and delete are each
+  reflected in the index after debounce, with
+  `backend == "watchdog"`, `failures == 0`, and clean
+  shutdown. It passes on the base and after the change
+  (verify-only; no defect conversion was needed) and
+  passed three consecutive QA runs without flake.
+  Watchdog live delivery therefore moves from
+  still-untested to tested (see "Still untested" and
+  Acceptance status); the polling/reconciliation test
+  still passes.
+- **Security return-loop hardening.** Independent
+  security review required two return loops (below).
+  Qualified-name composition is now capped at the
+  innermost 64 ancestor segments plus the leaf and
+  1024 characters (leaf never dropped; a single
+  over-long segment truncates), applied in the
+  Tree-sitter walk, prototype and namespace/impl
+  prefixes, the scope pre-scan, and the Python visitor,
+  so deep nesting is linear instead of quadratic
+  (50,000 nested Rust mods parse in about 1.7 s with
+  bounded name bytes, where the uncapped composition
+  was OOM-killed). `SECRET_PATTERNS[3]` drops its
+  unbounded prefix run and makes the suffix run
+  possessive; output equivalence with the old pattern
+  was proven independently (an 88,021-case corpus with
+  zero `redact()` mismatches, plus targeted and fuzz
+  comparisons in review). Per-node parent walks in the
+  Rust, CommonJS, and field gates were replaced with
+  stack-carried parent types, removing the remaining
+  depth quadratics; no `node.parent` code sites remain
+  in `parsers.py`.
+- Suite after the fixes: **188 passed** with parsers
+  installed; **51 passed, 137 skipped** without. Base
+  `279f44a`: 145 passed / 39 passed + 106 skipped. The
+  delta is 43 tests (32 from the tests-first phase —
+  28 regressions plus 4 automation, with 9 flipped in
+  place — 7 from security return loop 1, and 4 from
+  return loop 2): with parsers 145 + 43 = 188; without,
+  12 of the new tests pass and 31 skip (51 passed,
+  106 + 31 = 137 skipped). Ruff check and format
+  clean; test-gap covered=3, gap=0. Fail-before: the
+  tests-first set fails **36** on `279f44a` with
+  parsers (9 flipped + 24 new regressions + 3
+  resilience; the scan-level test fails with the
+  original `IntegrityError`), re-verified identically
+  in a pristine scratch copy; remediation tests are
+  likewise fail-before verified (batch-atomicity with
+  the `BEGIN` nesting removed, deep-nesting timing
+  bounds with parent walks restored, first-loop
+  reconciliation with the old `last_full` restored).
+  Guards that pass on the base by design are named in
+  the run evidence (associated-gate exclusions,
+  unresolvable-receiver fail-closed, CommonJS
+  exclusions and no-double-emission, and the
+  Tree-sitter leg of the collapse invariant).
+- Independent verdicts: QA **PASS** (full suite both
+  configurations, fail-before re-check, probe table,
+  symbol-loss diff, V1 run three times, adversarial
+  probes; no defects); security **PASS after 2 return
+  loops** (initial FAIL on SEC-2 qualified-name
+  composition quadratic/OOM, SEC-3 gate parent walks,
+  and SEC-1 savepoint batch atomicity; re-audit FAIL
+  on SEC-4 CommonJS and SEC-5 field parent-walk
+  quadratics plus OBS-5 first-loop reconciliation;
+  final re-audit PASS with SEC-1..5 and OBS-5 closed);
+  code review **APPROVE** (no blocking findings; the
+  interface-body gate, the `SECRET_PATTERNS` change,
+  one corrected test line assertion, and applying the
+  composition cap in the Python visitor and scope
+  pre-scan were each judged justified; minors M1/M2
+  are recorded under Known limitations). Broken-syntax
+  degradation (confidence 0.4) is unchanged.
+- Probe and symbol-loss: probes via `parse()` /
+  `tree_sitter_parse()` directly match the expected
+  symbols for every fix. The heuristic-vs-Tree-sitter
+  loss diff is `lost=[]` except the whitelisted bogus
+  heuristic enum named `class`, whose removal is the
+  fix itself. Self-indexing JXPI itself yields an
+  identical symbol set before and after (433 symbols,
+  48 files; no additions or removals), confirming no
+  Python-path regression on this corpus; the
+  AnnAssign/tuple additions are proven by probes and
+  regression tests where those constructions occur.
+- benchmark (250 files): no regression beyond noise. The
+  measurement session shared the VM with an unrelated
+  CPU-saturating process, so wall-clock values are inflated
+  for base and new code identically; the verdict rests on
+  same-session CPU-time A/B (initial-scan CPU +0.6–2.7%,
+  unchanged/one-file CPU new ≤ base, search CPU equal) and
+  the cleanest run's medians (keyword 8.805 ms, semantic
+  9.737 ms, hybrid 11.994 ms — bracketing run-002/run-006).
+  DB size identical (1,245,184 B), RSS unchanged. Synthetic
+  workload, shared VM — not a monorepo claim.
+
 ### Measured performance on Linux
 
 Same synthetic 250-file workload, different hardware (1.5 CPU / 6 GB VM), so
@@ -363,8 +588,6 @@ conditions, not a platform claim.
 
 - Pretrained neural embeddings: `sentence_transformers` not installed;
   local LSA only.
-- Watchdog live `Observer` event delivery and debounce: watchdog is installed
-  on Linux, but the suite proves polling/reconciliation, not live events.
 - Windows-only behavior (PowerShell installer, permanent-install WinError 5,
   `.venv/Scripts/jxpi.exe`) was not reproduced on Linux, by design.
 - Large-monorepo performance: the benchmark is a bounded synthetic workload.
@@ -372,39 +595,104 @@ conditions, not a platform claim.
 ### Known limitations from the Linux work
 
 - Tree-sitter extraction is syntax-level (`status="partial"`).
-  After run-006 (2026-12-21) the remaining bounded limitations
+  After run-007 (2026-12-21) the remaining bounded limitations
   are:
-  - CommonJS assignment exports (`exports.f = () => {}`,
-    `module.exports = function() {}`) extract no symbol; the
-    name lives in a member-expression assignment with several
-    shapes. Declaration bindings and object-literal `pair`
-    arrows (including `module.exports = { g: () => 1 }`) do
-    extract.
   - A namespace free function whose namespace is declared only
     in a header (not in the parsed file) may stay classified
     `method` under the unknown-scope fallback; its qualified
     name is still correct. Namespaces declared in-file
-    classify correctly.
-  - Prototype/definition deduplication is per parsed file:
-    cross-file declaration/definition pairs both survive as
-    symbols.
-  - Rust `mod` items do not qualify their contents
-    (`mod m { impl S { … } }` yields `S.run`, not `m.S.run`),
-    and trait associated types/constants extract no symbol.
-  - TypeScript parameter properties
-    (`constructor(private f = () => 1)`) and string-named or
-    computed field/signature names extract no symbol.
-  - `class`/`struct` specifier use sites still emit duplicate
-    class symbols qualified by the enclosing function
-    (`void f(struct S* s)` also yields `f.S`); this predates
-    run-006 (identical on `dcfd98b`) — the body-or-forward
-    gate was applied to enums and unions only.
+    classify correctly. Fixing this needs cross-file
+    namespace knowledge and stays report-only.
+  - Deduplication is per parsed file: cross-file
+    declaration/definition pairs (prototype, specifier
+    forward/definition, Rust file-module children in other
+    files) both survive as symbols. Both locations are
+    legitimate; consumers can group by qualified name.
   - Same-line overloads collapse to the first symbol: the
     schema `UNIQUE(file_id, qualified_name, start_line)`
     cannot store two same-line symbols with one qualified
     name, so the parser keeps the first in document order
     (definition preference applied first). Overloads on
-    distinct lines are all stored.
+    distinct lines are all stored. A proper fix needs a
+    schema v3 migration (a design note exists: add
+    `symbols.start_column`, backfill 0, and re-key UNIQUE
+    to `(file_id, qualified_name, start_line,
+    start_column)`; `symbol_locations.column_number`
+    already exists but is never populated) under the
+    destructive-migration gate.
+  - Qualified-name composition is capped at the innermost
+    64 ancestor segments plus the leaf and 1024
+    characters. Beyond the cap, outermost scope segments
+    are dropped (the leaf is always kept, truncated only
+    if it alone exceeds 1024 characters), so a child's
+    capped name may no longer carry its parent symbol's
+    qualified name as a prefix, and distinct deep branches
+    sharing their innermost 64 segments share capped
+    names (same-line pairs collapse to one; different-line
+    pairs are both stored under the same capped name).
+    Parent-prefix linkage for graph/DEFINES consumers is
+    therefore best-effort beyond the cap; names with at
+    most 64 ancestors are exact (review finding M2).
+  - An object-literal method named `constructor` with a
+    modifier parameter emits a bare `field` on invalid
+    TypeScript (`const o = { constructor(private x: number)
+    {} }` yields field `x`): the parameter-property gate
+    matches the `method_definition` name without requiring
+    class ancestry. Parameter properties in anonymous
+    class expressions likewise emit bare field names.
+    Valid class constructors are unaffected (review
+    finding M1).
+  - CommonJS extraction is contained to top-level
+    `exports.<prop>`, `module.exports.<prop>`, and
+    `module.exports = <function>` with function values.
+    Root matching is lexical, so top-level shadow bindings
+    (`const exports = {}; exports.x = () => {}`) emit
+    false-positive export symbols. Deep chains
+    (`exports.x.y`), subscript/computed left-hand sides,
+    alias roots, nested-scope assignments,
+    `Object.assign(exports, …)` as a binding, and
+    destructuring re-exports stay unemitted.
+  - Rust associated types/constants emit only inside
+    trait/impl bodies (strict gate): top-level, mod-level,
+    and fn-local `const`/`type` items and all
+    `static_item`s stay unemitted.
+  - C++ friend class forwards (`friend class F;`) emit no
+    symbol: the grammar produces no specifier node for
+    them (pre-existing grammar gap), so the gate never
+    sees them.
+  - Body-scale secret redaction remains quadratic on
+    keyword-dense text (pre-existing, OBS-6): `redact()`
+    over whole files is dominated by the untouched
+    unquoted-secret pattern on long contiguous keyword
+    runs. Qualified-name inputs to redaction are capped
+    at 1024 characters and fast after the run-007
+    possessive fix, and the base behaviour is strictly
+    worse; run-007 does not extend this surface. A
+    follow-up should bound the remaining patterns with
+    equivalence tests.
+  - String-named and computed JS/TS field and signature
+    names, interface index signatures, object-literal
+    non-function `pair` values, and destructured/rest
+    parameter-property patterns extract no symbol.
+  - Two body definitions of one specifier name in a file
+    are both kept fail-safe (primary template versus
+    explicit specialisation share the stripped name
+    `Box`); specifier dedup never merges two bodies.
+  - Go qualified receivers drop the package
+    (`pkg.S[T]` → `S.Run`): methods cannot be defined on
+    foreign-package types in valid Go, so this is
+    best-effort on invalid code. Unresolvable receivers
+    stay bare methods.
+  - The Python constant model stays bounded: attribute
+    constants (`self.FOO`), lowercase annotated variables,
+    and annotated `__all__` exports extract no symbol.
+    The per-file scan guard covers `IntegrityError`
+    only by design; other storage faults abort CLI scans
+    visibly (the watcher survives them via its broader
+    `sqlite3.Error` catch), and the guard's
+    `index_errors` text is schema-only identifiers
+    inserted without a redaction pass (verified to carry
+    no source text).
   - A `function_declaration` inside a JS class static block
     classifies as a method (`C.sf`); variable bindings in the
     same block stay functions (`C.sa`).
@@ -419,26 +707,21 @@ conditions, not a platform claim.
     QA-verified `const S&` declaration with `S const&`
     definition yields one symbol, while `const` versus
     non-`const` and `S&` versus `S&&` stay distinct).
-  - Pre-existing, outside the Tree-sitter path: same-line
-    repeated Python uppercase constants (`FOO = 1; FOO = 2`)
-    emit duplicate symbols and crash `Indexer.scan` with the
-    same UNIQUE `IntegrityError`. Byte-identical on `dcfd98b`
-    and untouched by run-006; extending the same-line
-    collapse to the Python AST path is a follow-up candidate.
   - Pathological nesting degrades per symbol, never
-    file-wide: declarator/scope bounds (32), the
-    namespace/class classification sets (prefixes capped at
-    depth 64 — beyond it, qualified-scope classification
-    falls back to `method` while qualified names stay exact
-    and direct definitions are unaffected), Ruby scope
-    segments (iterative, capped at 4096), and a `MemoryError`
-    handler that degrades the file to heuristic extraction
-    instead of escaping. Namespace prefix joins and aggregate
-    qualified-name storage remain quadratic in total
-    characters at extreme depth (pre-existing emission cost),
-    bounded by the file-size cap; the worst measured crafted
-    case (a ~1 MiB, 50,000-deep namespace nest) parses in
-    about 10 s on the validation VM.
+    file-wide, and stays linear: declarator/scope bounds
+    (32), the namespace/class classification sets
+    (prefixes capped at depth 64 — beyond it,
+    qualified-scope classification falls back to `method`
+    while direct definitions are unaffected), the
+    qualified-name composition cap above, Ruby scope
+    segments (iterative, capped at 4096), stack-carried
+    gate checks with no per-node parent walks, and a
+    `MemoryError` handler that degrades the file to
+    heuristic extraction instead of escaping. The worst
+    measured crafted cases on the validation VM (50,000
+    nested Rust mods; 20,000 nested C++ structs) parse in
+    about 1–2 s with name bytes bounded by
+    symbols × 1024.
   - Pre-existing grammar/error-tree residuals: a
     global-qualified member definition with a class return
     type absorbs the return type as a scope
@@ -450,6 +733,12 @@ conditions, not a platform claim.
     specialisation member and its primary-template prototype
     share the stripped qualified name (`Box.get`) and
     deduplicate as one symbol.
+  - Pretrained neural embeddings remain unverified: only
+    the local LSA backend is tested, and verifying a
+    neural model needs an approved model download (no
+    download code exists). Windows/macOS behaviour,
+    including the Watchdog backends there, remains
+    unverified for lack of a host (see "Still untested").
 - `default_home()` now absolutizes an explicit `JXPI_HOME`
   override itself (`expanduser().absolute()`, run-006 F10);
   `absolute()` does not resolve symlinks, and storage
@@ -465,20 +754,20 @@ conditions, not a platform claim.
 | --- | --- | --- |
 | Initialization, registry, external SQLite, FTS5 | Yes | Permanent Windows LocalAppData location blocked (WinError 5); Linux external home exercised |
 | Multiple repositories and cross-project retrieval | Yes | Validation includes JXPI and an explicit sample fixture |
-| Python AST, declarations, static relationships | Yes | Dynamic behavior and full type resolution remain incomplete |
+| Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants and the `parse()`-exit same-line duplicate collapse after run-007 | Dynamic behavior and full type resolution remain incomplete; attribute/lowercase annotated constants stay outside the constant model |
 | Requested language classification | Yes | Rich language coverage requires more tested adapters |
-| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006 section); C/C++ declarator names, prototypes, operators including conversion operators, gated enums/unions, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, and Rust impl/trait methods extract after the 2026-12-19 and 2026-12-21 fixes (**145 passed** with parsers) | Bounded syntax-level extraction (see "Known limitations"): CommonJS assignment exports unmapped, header-only namespace functions may stay `method`, cross-file decl/def duplicates remain, Rust `mod` qualification absent, TS parameter properties and string/computed names unmapped, class/struct use-site duplicates pre-existing, same-line overloads collapse to first (DB UNIQUE limit), classification sets capped at depth 64; not runtime tested on Windows |
+| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`), contained CommonJS assignment exports, Rust impl/trait methods, `mod` qualification and associated types/constants, and Go receiver-qualified methods extract after the 2026-12-19 and 2026-12-21 fixes (parser revision `jxpi-4`; **188 passed** with parsers) | Bounded syntax-level extraction (see "Known limitations"): header-only namespace functions may stay `method`, cross-file decl/def duplicates remain, same-line overloads collapse to first (DB UNIQUE limit; schema v3 design note exists), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap, CommonJS beyond the contained shapes unmapped with shadowed-root false positives, Rust top-level `const`/`type`/`static` unemitted, friend forwards unemitted (grammar gap), string/computed field names unmapped; not runtime tested on Windows |
 | API/database extraction | Tested supported declarations | Comprehensive schemas, middleware, migrations and ORM relations remain partial |
 | Architecture reports with evidence | Yes, all 20 topics | Unknowns remain where evidence is insufficient |
 | Full-text and real semantic/hybrid search | Yes, LSA | Pretrained neural model not installed or tested |
 | Investigation and decision memory | Yes | Test verification is the saving agent's recorded assertion |
-| Incremental updates, recovery, polling, freshness | Yes | Watchdog live Observer delivery unproven (installed on Linux; polling/reconciliation is what is tested); syntax-tree edit reuse not implemented |
+| Incremental updates, recovery, polling, freshness | Yes — polling/reconciliation and Watchdog live `Observer` delivery both tested on Linux (`test_watcher_live_observer_create_modify_delete`: create/modify/delete reflected through debounce with `backend == "watchdog"`; per-file storage-failure guard and watcher `sqlite3.Error` survival tested) | Syntax-tree edit reuse not implemented; Watchdog backends on Windows/macOS unexercised |
 | Git metadata | Branch and dirty-source tests | Commit hash reading implemented; no user repository commits created |
 | MCP | All 39 tools exercised over stdio on Windows; 39 listed with a subset exercised on Linux | Data payloads use a validated JSON envelope rather than a distinct typed model for every result row |
 | Skill and global instruction policy | Bundle and isolated install verified | Live user installation blocked; Codex restart required afterward |
 | Security check and SQLite integrity | Passed on actual validation data | Pattern-based secret detection and process-tree listener audit have stated limits |
 | Backups/restoration | Yes | Filesystem protection; no application-level encryption |
-| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix; relative `JXPI_HOME` absolutized in `default_home()` (`expanduser().absolute()`) after the 2026-12-21 fix | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; storage validation still rejects in-repository and symlinked destinations |
+| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix; relative `JXPI_HOME` absolutized in `default_home()` (`expanduser().absolute()`) after the 2026-12-21 run-006 fix; home-path handling unchanged in run-007 | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; storage validation still rejects in-repository and symlinked destinations |
 
 ## Finish the user-level installation
 

@@ -106,6 +106,28 @@ def test_mandatory_exclusions_redaction_and_classification():
     assert language(Path("a.kt")) == "kotlin"
 
 
+def test_redaction_keyword_pattern_bounds_and_equivalence():
+    # SEC-2: the quoted-secret pattern no longer backtracks over long
+    # dotted runs, but detection is unchanged: keywords embedded in
+    # long key names (either side) and after dotted prefixes still
+    # redact, and ordinary dotted names pass through untouched.
+    import time
+
+    assert "longprefix-value" not in redact("x" * 500 + 'token = "longprefix-value"')
+    assert "longsuffix-value" not in redact("token" + "y" * 500 + ' = "longsuffix-value"')
+    assert "dotted-value" not in redact('config.token = "dotted-value"')
+    assert "twice-value" not in redact('token.token = "twice-value"')
+    assert "typed-value" not in redact('my_token: str = "typed-value"')
+    assert "many-value" not in redact(".".join(["token"] * 50) + ' = "many-value"')
+    dotted = ".".join(f"m{i}" for i in range(200))
+    assert redact(dotted) == dotted
+    started = time.monotonic()
+    redact(".".join(["token"] * 170))
+    redact(".".join(f"m{i}" for i in range(400))[:1024])
+    elapsed = time.monotonic() - started
+    assert elapsed < 2, f"redact on dotted names took {elapsed:.2f}s"
+
+
 def test_schema_upgrade_preserves_registry_and_rejects_future_versions(db, project):
     with db.connect() as conn:
         conn.execute("DROP INDEX files_seen_job")

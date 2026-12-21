@@ -53,12 +53,44 @@ def symbol(
     )
 
 
+# Qualified-name composition caps (run-007 SEC-2). Generic composition
+# prepends the full ancestor path at every nesting level, so total
+# qualified-name bytes grow O(depth^2) on pathological nesting (10k
+# nested Rust mods -> 289MB of names, 50k -> OOM at parse) and the
+# resulting long dotted strings feed superlinear redaction cost at scan
+# time. The caps keep composition linear: at most 64 ancestor segments
+# plus the leaf segment, and at most 1024 characters total. Beyond the
+# cap a name loses its outermost scope segments (the leaf segment is
+# never dropped; a single segment longer than the length cap is
+# truncated to fit). Names with <=64 ancestors and <=1024 characters
+# are unchanged. Precedents: the 64-segment namespace classification
+# cap in _collect_scopes and the 4096-segment Ruby scope cap.
+_MAX_QUALIFIED_ANCESTORS = 64
+_MAX_QUALIFIED_LENGTH = 1024
+
+
+def _cap_qualified_name(qualified: str) -> str:
+    if len(qualified) <= _MAX_QUALIFIED_LENGTH and qualified.count(".") <= _MAX_QUALIFIED_ANCESTORS:
+        return qualified
+    segments = qualified.split(".")
+    if len(segments) > _MAX_QUALIFIED_ANCESTORS + 1:
+        segments = segments[-(_MAX_QUALIFIED_ANCESTORS + 1) :]
+    while len(segments) > 1 and sum(len(seg) for seg in segments) + len(segments) - 1 > (
+        _MAX_QUALIFIED_LENGTH
+    ):
+        segments.pop(0)
+    capped = ".".join(segments)
+    if len(capped) > _MAX_QUALIFIED_LENGTH:
+        capped = capped[:_MAX_QUALIFIED_LENGTH]
+    return capped
+
+
 def parser_revision(language: str) -> str:
     try:
         pack = importlib.metadata.version("tree-sitter-language-pack")
     except importlib.metadata.PackageNotFoundError:
         pack = "absent"
-    return f"jxpi-3;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
+    return f"jxpi-4;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
 
 
 def _name(node: ast.AST) -> str:
@@ -66,6 +98,21 @@ def _name(node: ast.AST) -> str:
         return ast.unparse(node)
     except (ValueError, RecursionError):
         return "<unknown>"
+
+
+def _constant_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    stack: list[ast.AST] = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            if cur.id.isupper():
+                names.append(cur.id)
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(reversed(cur.elts))
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+    return names
 
 
 class PythonVisitor(ast.NodeVisitor):
@@ -80,7 +127,7 @@ class PythonVisitor(ast.NodeVisitor):
             if isinstance(node, ast.ClassDef)
             else ("method" if self.kinds and self.kinds[-1] == "class" else "function")
         )
-        qualified = ".".join([*self.scope, node.name])
+        qualified = _cap_qualified_name(".".join([*self.scope, node.name]))
         signature = (
             "class " + node.name
             if kind == "class"
@@ -286,11 +333,11 @@ class PythonVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
-            if isinstance(target, ast.Name) and target.id.isupper():
+            for name in _constant_names(target):
                 self.result.symbols.append(
                     symbol(
-                        target.id,
-                        ".".join([*self.scope, target.id]),
+                        name,
+                        _cap_qualified_name(".".join([*self.scope, name])),
                         "constant",
                         node.lineno,
                         node.end_lineno or node.lineno,
@@ -306,6 +353,20 @@ class PythonVisitor(ast.NodeVisitor):
                     for item in node.value.elts
                     if isinstance(item, ast.Constant)
                 )
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        target = node.target
+        if isinstance(target, ast.Name) and target.id.isupper():
+            self.result.symbols.append(
+                symbol(
+                    target.id,
+                    _cap_qualified_name(".".join([*self.scope, target.id])),
+                    "constant",
+                    node.lineno,
+                    node.end_lineno or node.lineno,
+                )
+            )
         self.generic_visit(node)
 
 
@@ -334,6 +395,7 @@ NODE_KINDS = {
     "enum_item": "enum",
     "enum_specifier": "enum",
     "module": "module",
+    "mod_item": "module",
     "type_alias_declaration": "type",
     "type_spec": "type",
 }
@@ -654,18 +716,36 @@ def _dedup_key(resolved: _Declarator, qualified: str, kind: str, data: bytes):
 
 
 def _apply_prototype_dedup(pending: list) -> list:
-    definition_keys = {key for _sym, key, is_proto in pending if key is not None and not is_proto}
+    definition_keys = {
+        key for _sym, key, is_proto, _spec in pending if key is not None and not is_proto
+    }
     seen_prototype_keys = set()
     kept = []
-    for sym, key, is_proto in pending:
+    for entry in pending:
+        _sym, key, is_proto, _spec = entry
         if key is not None and is_proto:
             if key in definition_keys:
                 continue
             if key in seen_prototype_keys:
                 continue
             seen_prototype_keys.add(key)
-        kept.append(sym)
+        kept.append(entry)
     return kept
+
+
+def _apply_specifier_dedup(pending: list) -> list:
+    groups: dict = {}
+    for index, (sym, _key, _is_proto, spec_info) in enumerate(pending):
+        if spec_info is None:
+            continue
+        groups.setdefault((sym["qualified_name"], sym["kind"]), []).append((index, spec_info[0]))
+    drop: set = set()
+    for entries in groups.values():
+        if any(has_body for _index, has_body in entries):
+            drop.update(index for index, has_body in entries if not has_body)
+        else:
+            drop.update(index for index, _has_body in entries[1:])
+    return [sym for index, (sym, _k, _p, _s) in enumerate(pending) if index not in drop]
 
 
 def _collapse_duplicate_symbols(symbols: list) -> list:
@@ -699,11 +779,10 @@ def _specifier_is_declaration(node, parent_node) -> bool:
         "linkage_specification",
     }:
         return True
-    if parent_node.type in {
-        "declaration",
-        "field_declaration",
-    } and not parent_node.children_by_field_name("declarator"):
-        return True
+    if parent_node.type in {"declaration", "field_declaration"}:
+        real = [d for d in parent_node.children_by_field_name("declarator") if not d.is_missing]
+        if not real:
+            return True
     return False
 
 
@@ -769,11 +848,21 @@ def _collect_scopes(root, data: bytes):
             if _specifier_is_declaration(node, parent_node):
                 name = _specifier_name(node, data)
                 if name:
-                    prefix = class_prefix or ".".join(ns_list)
-                    path = prefix + "." + name if prefix else name
+                    dotted = name.replace("::", ".")
+                    # Join only the innermost namespace segments: paths
+                    # past the 64-segment classification cap are never
+                    # stored, and an unbounded join per specifier would
+                    # make deep namespace nesting quadratic (SEC-2).
+                    prefix = class_prefix or ".".join(ns_list[-(_MAX_QUALIFIED_ANCESTORS + 1) :])
+                    if prefix and (dotted == prefix or dotted.startswith(prefix + ".")):
+                        path = dotted
+                    elif prefix:
+                        path = prefix + "." + dotted
+                    else:
+                        path = dotted
                     if path.count(".") < 64:
                         class_paths.add(path)
-                    class_prefix = path
+                    class_prefix = _cap_qualified_name(path)
         if pushed:
             stack.append((node, parent_node, class_prefix, pushed))
         if node.type == "function_definition":
@@ -813,6 +902,16 @@ def _compose_and_classify(
     else:
         kind = "method"
     return chosen, kind
+
+
+def _rust_associated_gate(parent_type, grandparent_type) -> bool:
+    # Parent/grandparent types are carried in the walk stack (SEC-3):
+    # py-tree-sitter node.parent walks from the root, so per-node parent
+    # hops cost O(depth) each and make deep nesting quadratic.
+    return parent_type == "declaration_list" and grandparent_type in {
+        "trait_item",
+        "impl_item",
+    }
 
 
 def _rust_impl_type_name(node, data: bytes):
@@ -923,6 +1022,118 @@ def _binding_symbol(node, data: bytes):
     return None
 
 
+def _go_receiver_name(node, data: bytes) -> str | None:
+    receiver = node.child_by_field_name("receiver")
+    if receiver is None:
+        return None
+    params = [c for c in receiver.named_children if c.type == "parameter_declaration"]
+    if not params:
+        return None
+    current = params[0].child_by_field_name("type")
+    for _ in range(32):
+        if current is None:
+            return None
+        if current.type == "type_identifier":
+            return _node_text(current, data) or None
+        if current.type == "pointer_type":
+            named = current.named_children
+            current = named[0] if named else None
+            continue
+        if current.type == "generic_type":
+            current = current.child_by_field_name("type")
+            continue
+        if current.type == "qualified_type":
+            name_node = current.child_by_field_name("name")
+            return _node_text(name_node, data) if name_node else None
+        return None
+    return None
+
+
+def _field_symbol(node, data: bytes, parent_type):
+    # parent_type is carried in the walk stack (SEC-5): a node.parent
+    # hop per property_signature costs O(depth), and nested object
+    # types nest property_signatures arbitrarily deep.
+    if node.type == "field_definition":
+        name_node = node.child_by_field_name("property")
+        if name_node is not None and name_node.type in {
+            "property_identifier",
+            "private_property_identifier",
+        }:
+            return _node_text(name_node, data)
+        return None
+    if node.type == "public_field_definition":
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type in {
+            "property_identifier",
+            "private_property_identifier",
+        }:
+            return _node_text(name_node, data)
+        return None
+    if node.type == "property_signature":
+        if parent_type != "interface_body":
+            return None
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "property_identifier":
+            return _node_text(name_node, data)
+        return None
+    return None
+
+
+def _parameter_property_name(node, data: bytes, in_constructor_params: bool):
+    # in_constructor_params is computed once per formal_parameters node
+    # at stack-push time (SEC-5): the two node.parent hops it replaces
+    # cost O(depth) per parameter, and nested constructors nest
+    # parameters arbitrarily deep.
+    if not any(c.type in {"accessibility_modifier", "readonly"} for c in node.children):
+        return None
+    pattern = node.child_by_field_name("pattern")
+    if pattern is None or pattern.type != "identifier":
+        return None
+    if not in_constructor_params:
+        return None
+    return _node_text(pattern, data)
+
+
+def _commonjs_export(node, data: bytes, parent_type, grandparent_type):
+    # Parent/grandparent types are carried in the walk stack (SEC-4):
+    # node.parent hops per assignment_expression cost O(depth) each,
+    # and assignment chains nest assignment_expressions arbitrarily
+    # deep. The gate admits only a program-child expression_statement.
+    if parent_type != "expression_statement" or grandparent_type != "program":
+        return None
+    left = node.child_by_field_name("left")
+    right = node.child_by_field_name("right")
+    if left is None or right is None or _function_value(right) is None:
+        return None
+    props: list[str] = []
+    current = left
+    root = None
+    for _ in range(8):
+        if current is None:
+            return None
+        if current.type == "member_expression":
+            prop = current.child_by_field_name("property")
+            if prop is None or prop.type != "property_identifier":
+                return None
+            props.append(_node_text(prop, data))
+            current = current.child_by_field_name("object")
+            continue
+        if current.type == "identifier":
+            root = _node_text(current, data)
+            break
+        return None
+    if root is None:
+        return None
+    chain = [root, *reversed(props)]
+    if chain == ["module", "exports"]:
+        return ("exports", "module.exports")
+    if len(chain) == 2 and chain[0] == "exports":
+        return (chain[1], chain[1])
+    if len(chain) == 3 and chain[:2] == ["module", "exports"]:
+        return (chain[2], chain[2])
+    return None
+
+
 def _signature_text(node, data: bytes) -> str:
     return (
         data[node.start_byte : min(node.end_byte, node.start_byte + 300)]
@@ -962,15 +1173,32 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
         else:
             namespace_paths, class_paths = set(), set()
         pending: list = []
-        stack = [(root, "", "", None, "", "")]
+        # Stack frames carry the parent node, the grandparent node
+        # type, and a constructor-parameters flag so per-node gates
+        # never walk node.parent (SEC-3/4/5).
+        stack = [(root, "", "", None, None, "", "", False)]
         while stack:
-            node, parent, parent_kind, parent_node, namespace_parent, scope_kind = stack.pop()
+            (
+                node,
+                parent,
+                parent_kind,
+                parent_node,
+                grandparent_type,
+                namespace_parent,
+                scope_kind,
+                in_constructor_params,
+            ) = stack.pop()
             kind = NODE_KINDS.get(node.type)
             name_node = node.child_by_field_name("name")
             name = _node_text(name_node, data) if name_node else None
             override = ""
             is_global = False
             ruby_override = None
+            spec_override = None
+            go_qualified = None
+            param_qualified = None
+            cjs_qualified = None
+            suppress_parent = False
             resolved = None
             binding_locked = False
             skip_generic = False
@@ -978,16 +1206,28 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                 stripped = _specifier_name(node, data)
                 if stripped:
                     name = stripped
+                    if "::" in stripped:
+                        spec_override = stripped.replace("::", ".")
+                        name = spec_override.rsplit(".", 1)[-1]
             if language == "ruby" and node.type in {"class", "module"} and name_node is not None:
                 if name_node.type == "scope_resolution":
                     segments = _ruby_scope_segments(name_node, data)
                     if segments:
                         name = segments[-1]
                         ruby_override = ".".join(segments)
-            if node.type in {"enum_specifier", "union_specifier"} and not _specifier_is_declaration(
-                node, parent_node
-            ):
+            if node.type in {
+                "class_specifier",
+                "struct_specifier",
+                "enum_specifier",
+                "union_specifier",
+            } and not _specifier_is_declaration(node, parent_node):
                 kind = None
+            if node.type in {"associated_type", "type_item", "const_item"} and (
+                _rust_associated_gate(
+                    parent_node.type if parent_node is not None else None, grandparent_type
+                )
+            ):
+                kind = "constant" if node.type == "const_item" else "type"
             if node.type in _SIGNATURE_NAME_GATES:
                 if name_node is None or name_node.type != "property_identifier":
                     kind = None
@@ -1019,6 +1259,7 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                     else:
                         qualified = emit_parent + "." + proto.name if emit_parent else proto.name
                         proto_kind = "method" if emit_parent_kind == "class" else "function"
+                    qualified = _cap_qualified_name(qualified)
                     key = _dedup_key(proto, qualified, proto_kind, data)
                     pending.append(
                         (
@@ -1033,6 +1274,7 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                             ),
                             key,
                             True,
+                            None,
                         )
                     )
                 skip_generic = True
@@ -1041,10 +1283,48 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                 "field_definition",
                 "public_field_definition",
                 "pair",
+                "property_signature",
             }:
                 binding = _binding_symbol(node, data)
                 if binding is not None:
                     kind, name = binding
+                    binding_locked = True
+                else:
+                    field_name = _field_symbol(
+                        node, data, parent_node.type if parent_node is not None else None
+                    )
+                    if field_name is not None:
+                        kind, name = "field", field_name
+                        binding_locked = True
+            elif node.type in {"required_parameter", "optional_parameter"}:
+                prop_name = _parameter_property_name(node, data, in_constructor_params)
+                if prop_name is not None:
+                    kind, name = "field", prop_name
+                    binding_locked = True
+                    suppress_parent = True
+                    if parent_kind == "method" and parent.endswith(".constructor"):
+                        class_qualified = parent.rsplit(".", 1)[0]
+                        param_qualified = class_qualified + "." + prop_name
+                    else:
+                        param_qualified = prop_name
+            elif node.type == "method_declaration" and name:
+                receiver_name = _go_receiver_name(node, data)
+                if receiver_name:
+                    go_qualified = receiver_name + "." + name
+            elif node.type == "assignment_expression" and language in {
+                "javascript",
+                "typescript",
+                "tsx",
+            }:
+                cjs = _commonjs_export(
+                    node,
+                    data,
+                    parent_node.type if parent_node is not None else None,
+                    grandparent_type,
+                )
+                if cjs is not None:
+                    name, cjs_qualified = cjs
+                    kind = "function"
                     binding_locked = True
             elif node.type == "singleton_method" and name:
                 ruby_override = _singleton_qualified(node, parent, name, data)
@@ -1061,6 +1341,21 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                         qualified = parent + "." + ruby_override
                     else:
                         qualified = ruby_override
+                elif spec_override:
+                    if parent and (
+                        spec_override == parent or spec_override.startswith(parent + ".")
+                    ):
+                        qualified = spec_override
+                    elif parent:
+                        qualified = parent + "." + spec_override
+                    else:
+                        qualified = spec_override
+                elif go_qualified:
+                    qualified = go_qualified
+                elif param_qualified is not None:
+                    qualified = param_qualified
+                elif cjs_qualified:
+                    qualified = cjs_qualified
                 elif override or is_global:
                     qualified, kind = _compose_and_classify(
                         namespace_parent, override, is_global, name, namespace_paths, class_paths
@@ -1073,7 +1368,19 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                         and parent_kind in {"class", "interface"}
                     ):
                         kind = "method"
+                # Bound every composed qualified name (SEC-2): the capped
+                # value is also what children inherit as their parent, so
+                # composition stays linear at any nesting depth.
+                qualified = _cap_qualified_name(qualified)
                 key = _dedup_key(resolved, qualified, kind, data) if resolved is not None else None
+                spec_info = None
+                if node.type in {
+                    "class_specifier",
+                    "struct_specifier",
+                    "enum_specifier",
+                    "union_specifier",
+                }:
+                    spec_info = (node.child_by_field_name("body") is not None,)
                 pending.append(
                     (
                         symbol(
@@ -1087,9 +1394,10 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                         ),
                         key,
                         False,
+                        spec_info,
                     )
                 )
-                emitted_qualified = qualified
+                emitted_qualified = None if suppress_parent else qualified
             child_parent, child_parent_kind = parent, parent_kind
             child_ns, child_scope = namespace_parent, scope_kind
             if emitted_qualified is not None:
@@ -1097,7 +1405,9 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                 child_parent_kind = kind
             elif node.type == "namespace_definition":
                 segments = _namespace_segments(node, data)
-                child_ns = ".".join([seg for seg in [namespace_parent, *segments] if seg])
+                child_ns = _cap_qualified_name(
+                    ".".join([seg for seg in [namespace_parent, *segments] if seg])
+                )
                 child_parent = child_ns
                 child_parent_kind = "namespace" if child_ns else ""
                 child_scope = "namespace"
@@ -1110,6 +1420,7 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                         child_parent = parent + "." + base
                     else:
                         child_parent = base
+                    child_parent = _cap_qualified_name(child_parent)
                     child_parent_kind = "class"
                     child_scope = "impl"
             elif node.type == "foreign_mod_item":
@@ -1118,11 +1429,37 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                 child_parent = namespace_parent
                 child_parent_kind = "namespace" if namespace_parent else ""
                 child_scope = "friend"
+            child_grandparent_type = parent_node.type if parent_node is not None else None
+            # SEC-5: parameters of a constructor's formal_parameters are
+            # the only nodes the parameter-property gate admits; resolve
+            # that once here from stack-carried nodes, not per parameter.
+            child_in_constructor_params = False
+            if (
+                node.type == "formal_parameters"
+                and parent_node is not None
+                and parent_node.type == "method_definition"
+            ):
+                method_name_node = parent_node.child_by_field_name("name")
+                child_in_constructor_params = (
+                    method_name_node is not None
+                    and _node_text(method_name_node, data) == "constructor"
+                )
             stack.extend(
-                (child, child_parent, child_parent_kind, node, child_ns, child_scope)
+                (
+                    child,
+                    child_parent,
+                    child_parent_kind,
+                    node,
+                    child_grandparent_type,
+                    child_ns,
+                    child_scope,
+                    child_in_constructor_params,
+                )
                 for child in reversed(node.named_children)
             )
-        result.symbols = _collapse_duplicate_symbols(_apply_prototype_dedup(pending))
+        result.symbols = _collapse_duplicate_symbols(
+            _apply_specifier_dedup(_apply_prototype_dedup(pending))
+        )
         return True
     except (LookupError, ValueError, RuntimeError, OSError, MemoryError) as exc:
         result.errors.append(f"Tree-sitter unavailable for {language}: {type(exc).__name__}")
@@ -1316,4 +1653,5 @@ def parse(path: Path, text: str, language: str) -> Parsed:
         result.status, result.confidence = "failed", 0.0
         # SyntaxError strings can contain source/secret values; store only location/type.
         result.errors.append(f"{type(exc).__name__} at line {getattr(exc, 'lineno', 'unknown')}")
+    result.symbols = _collapse_duplicate_symbols(result.symbols)
     return result
