@@ -17,8 +17,19 @@ def default_home() -> Path:
     if os.environ.get("JXPI_HOME"):
         return Path(os.environ["JXPI_HOME"])
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "JXPI"
-    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "jxpi"
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app_data) if local_app_data else Path.home() / "AppData/Local"
+        return base / "JXPI"
+    # XDG Base Directory spec: relative XDG_DATA_HOME values are ignored.
+    # An empty or relative value therefore falls back to ~/.local/share
+    # instead of yielding a CWD-dependent relative home.
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    base = (
+        Path(xdg_data_home)
+        if xdg_data_home and Path(xdg_data_home).is_absolute()
+        else Path.home() / ".local/share"
+    )
+    return base / "jxpi"
 
 
 class Settings(BaseModel):
@@ -59,6 +70,13 @@ class Settings(BaseModel):
 
     def initialize(self) -> None:
         self.storage_dir = validate_storage(self.storage_dir)
+        if os.name != "nt":
+            # The storage root itself must match the doctor claim (0700);
+            # mkdir(parents=True) below would otherwise create it with the
+            # process umask, and a pre-existing root keeps its looser mode.
+            root = no_links(self.storage_dir)
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            root.chmod(0o700)
         for name in (
             "config",
             "database",
@@ -77,6 +95,14 @@ class Settings(BaseModel):
             # CPython is incompatible with some restricted execution tokens.
             directory.mkdir(parents=True, exist_ok=True, mode=0o755 if os.name == "nt" else 0o700)
             if os.name != "nt":
+                # Tighten intermediate parents (e.g. indexes/, models/)
+                # created implicitly by parents=True, stopping at the
+                # storage root; no_links fails closed on symlinked parts
+                # before chmod can follow them.
+                parent = directory.parent
+                while parent != self.storage_dir and self.storage_dir in parent.parents:
+                    no_links(parent).chmod(0o700)
+                    parent = parent.parent
                 directory.chmod(0o700)
         config = no_links(self.storage_dir / "config/settings.toml")
         if not config.exists():

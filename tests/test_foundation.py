@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,40 @@ def test_database_configuration_and_integrity(db):
     assert settings.network_access is False
     assert settings.database.is_file()
     assert len(db.rows("SELECT name FROM sqlite_master WHERE type='table'")) > 35
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes")
+def test_initialize_tightens_storage_directories(tmp_path):
+    storage = tmp_path / "home"
+    (storage / "indexes").mkdir(parents=True)
+    storage.chmod(0o777)
+    (storage / "indexes").chmod(0o777)
+    tmp_path.chmod(0o755)
+    parent_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+    old_umask = os.umask(0o002)
+    try:
+        Settings(storage_dir=storage).initialize()
+    finally:
+        os.umask(old_umask)
+    directories = [storage, *[path for path in storage.rglob("*") if path.is_dir()]]
+    assert {path.relative_to(storage).as_posix() for path in directories[1:]} == {
+        "backups",
+        "cache",
+        "config",
+        "database",
+        "exports",
+        "indexes",
+        "indexes/relationships",
+        "indexes/repositories",
+        "indexes/symbols",
+        "logs",
+        "models",
+        "models/embeddings",
+        "runtime",
+    }
+    for directory in directories:
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
+    assert stat.S_IMODE(tmp_path.stat().st_mode) == parent_mode
 
 
 def test_registry_multiple_discovery_and_unregistration(db, sandbox, project):
@@ -85,3 +121,20 @@ def test_schema_upgrade_preserves_registry_and_rejects_future_versions(db, proje
         conn.execute("PRAGMA user_version=99")
     with pytest.raises(RuntimeError):
         Database(db.settings)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX XDG branch")
+def test_default_home_ignores_empty_and_relative_xdg(monkeypatch):
+    from jxpi.config import default_home
+
+    monkeypatch.delenv("JXPI_HOME", raising=False)
+    fallback = Path.home() / ".local/share" / "jxpi"
+    monkeypatch.setenv("XDG_DATA_HOME", "")
+    assert default_home() == fallback
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/data")
+    assert default_home() == fallback
+    assert default_home().is_absolute()
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    assert default_home() == fallback
+    monkeypatch.setenv("XDG_DATA_HOME", "/tmp/jxpi-xdg-test")
+    assert default_home() == Path("/tmp/jxpi-xdg-test/jxpi")

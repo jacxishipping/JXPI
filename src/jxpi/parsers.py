@@ -318,6 +318,8 @@ NODE_KINDS = {
     "method": "method",
     "class_declaration": "class",
     "class_definition": "class",
+    "class": "class",
+    "class_specifier": "class",
     "struct_item": "class",
     "struct_specifier": "class",
     "interface_declaration": "interface",
@@ -327,6 +329,73 @@ NODE_KINDS = {
     "type_alias_declaration": "type",
     "type_spec": "type",
 }
+
+
+def _declarator_name(node, data: bytes) -> tuple[str, str] | None:
+    """Resolve a C-family function name from its declarator chain.
+
+    C/C++ ``function_definition`` nodes have no ``name`` field; the
+    identifier sits inside nested declarators (function, pointer,
+    parenthesized, array, reference). Unwrap via the ``declarator``
+    field, bounded to 8 layers, to an identifier leaf. A
+    ``qualified_identifier`` leaf (``User::login``) yields the final
+    identifier plus its scope-qualified name. Returns
+    ``(name, qualified_override)`` where the override is ``""`` unless
+    a scope was found, or ``None`` when no identifier leaf is reached
+    (degrades to the pre-fix behaviour: no symbol).
+    """
+    current = node.child_by_field_name("declarator")
+    for _ in range(8):
+        if current is None:
+            return None
+        if current.type in {"identifier", "field_identifier", "destructor_name"}:
+            return data[current.start_byte : current.end_byte].decode("utf-8"), ""
+        if current.type == "qualified_identifier":
+            # The grammar nests qualified_identifier on the name side
+            # (A::B::f -> scope A, name qualified B::f); walk the chain
+            # so the leaf identifier is the name and every scope joins.
+            scopes = []
+            qualified_node = current
+            name = None
+            for _ in range(8):
+                scope_node = qualified_node.child_by_field_name("scope")
+                name_node = qualified_node.child_by_field_name("name")
+                if scope_node is not None:
+                    scopes.append(data[scope_node.start_byte : scope_node.end_byte].decode("utf-8"))
+                if name_node is None:
+                    return None
+                if name_node.type == "qualified_identifier":
+                    qualified_node = name_node
+                    continue
+                name = data[name_node.start_byte : name_node.end_byte].decode("utf-8")
+                break
+            if name is None:
+                return None
+            if not scopes:
+                # Bare global scope (``::f``): the grammar gives the
+                # qualified_identifier no scope field. It is a plain
+                # free function, not a method with a ".f" name.
+                return name, ""
+            qualified = ".".join(s.replace("::", ".") for s in scopes) + "." + name
+            return name, qualified
+        next_node = current.child_by_field_name("declarator")
+        if next_node is None and current.type in {
+            "parenthesized_declarator",
+            "reference_declarator",
+        }:
+            # These declarators carry no "declarator" field; the inner
+            # declarator is their single declarator/identifier child.
+            for child in current.named_children:
+                if child.type.endswith("_declarator") or child.type in {
+                    "identifier",
+                    "field_identifier",
+                    "qualified_identifier",
+                    "destructor_name",
+                }:
+                    next_node = child
+                    break
+        current = next_node
+    return None
 
 
 def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
@@ -355,14 +424,25 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
         result.confidence = 0.75 if not root.has_error else 0.4
         if root.has_error:
             result.errors.append("Syntax tree contains ERROR or missing nodes")
-        stack = [(root, "")]
+        stack = [(root, "", "")]
         while stack:
-            node, parent = stack.pop()
+            node, parent, parent_kind = stack.pop()
             kind = NODE_KINDS.get(node.type)
             name_node = node.child_by_field_name("name")
-            if kind and name_node:
-                name = data[name_node.start_byte : name_node.end_byte].decode("utf-8")
-                qualified = parent + "." + name if parent else name
+            name = (
+                data[name_node.start_byte : name_node.end_byte].decode("utf-8")
+                if name_node
+                else None
+            )
+            qualified_override = ""
+            if kind and name is None and node.type == "function_definition":
+                resolved = _declarator_name(node, data)
+                if resolved is not None:
+                    name, qualified_override = resolved
+                    if qualified_override or parent_kind == "class":
+                        kind = "method"
+            if kind and name:
+                qualified = qualified_override or (parent + "." + name if parent else name)
                 signature = (
                     data[node.start_byte : min(node.end_byte, node.start_byte + 300)]
                     .decode("utf-8", errors="replace")
@@ -380,7 +460,8 @@ def tree_sitter_parse(text: str, language: str, result: Parsed) -> bool:
                     )
                 )
                 parent = qualified
-            stack.extend((child, parent) for child in reversed(node.named_children))
+                parent_kind = kind
+            stack.extend((child, parent, parent_kind) for child in reversed(node.named_children))
         return True
     except (LookupError, ValueError, RuntimeError, OSError) as exc:
         result.errors.append(f"Tree-sitter unavailable for {language}: {type(exc).__name__}")
