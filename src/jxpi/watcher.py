@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import signal
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -81,7 +82,10 @@ def watch(db: Database, *, stop: threading.Event | None = None, poll_only: bool 
             signal.signal(sig, lambda *_: stop.set())
     scans = 0
     failures = 0
-    last_full = 0.0
+    # Backdate the last full scan by one reconciliation interval so
+    # the first loop iteration always reconciles, even on hosts whose
+    # monotonic clock (uptime) is below reconciliation_seconds (OBS-5).
+    last_full = time.monotonic() - db.settings.reconciliation_seconds
     try:
         while not stop.is_set():
             current = time.monotonic()
@@ -102,7 +106,7 @@ def watch(db: Database, *, stop: threading.Event | None = None, poll_only: bool 
                 try:
                     Indexer(db).scan(repo_id)
                     scans += 1
-                except (ValueError, OSError, TimeoutError):
+                except (ValueError, OSError, TimeoutError, sqlite3.Error):
                     failures += 1
                     logging.getLogger("jxpi").exception(
                         "watch_scan_failed repository_id=%s", repo_id

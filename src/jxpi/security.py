@@ -75,8 +75,19 @@ SECRET_PATTERNS = (
     re.compile(
         r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
     ),
+    # No [\w.-]* run before the keyword alternation and a possessive
+    # suffix run (run-007 SEC-2): unbounded runs on both sides of the
+    # alternation backtrack superlinearly on long dotted strings
+    # (0.19s at 1024 chars, 21s when keyword segments repeat). Both
+    # changes preserve matches and redacted output exactly. A prefix
+    # run only extends the match start backwards over key-name
+    # characters, which redact() preserves verbatim, and any match's
+    # keyword is itself a valid match start, so dropping the run
+    # finds the same value group. The tokens after the suffix run
+    # (quote, type colon, [:=]) can never match inside a [\w.-] run,
+    # so suffix backtracking never succeeds and possessive is safe.
     re.compile(
-        r"(?i)(?:[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*)[\"']?(?:\s*:\s*[\w.\[\]| ]{1,60})?\s*[:=]\s*[\"']([^\"'\r\n]{3,})[\"']"
+        r"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w.-]*+[\"']?(?:\s*:\s*[\w.\[\]| ]{1,60})?\s*[:=]\s*[\"']([^\"'\r\n]{3,})[\"']"
     ),
     re.compile(
         r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|https?)://[^\s/:]+:([^\s/@]+)@"
