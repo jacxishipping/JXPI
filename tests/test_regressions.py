@@ -218,3 +218,63 @@ def test_cli_version_flag(db):
     )
     assert proc.returncode == 0, proc.stderr
     assert "jxpi 0.1.0" in proc.stdout
+
+
+def _tree_sitter_symbols(text, language):
+    import pytest
+
+    if not importlib.util.find_spec("tree_sitter_language_pack"):
+        pytest.skip("tree-sitter language pack not installed")
+    from jxpi.parsers import Parsed, tree_sitter_parse
+
+    result = Parsed()
+    assert tree_sitter_parse(text, language, result)
+    assert result.parser == "tree-sitter"
+    assert result.confidence == 0.75
+    return {(s["name"], s["qualified_name"], s["kind"]) for s in result.symbols}
+
+
+def test_c_treesitter_extracts_main_and_pointer_function():
+    symbols = _tree_sitter_symbols("int *make() { return 0; }\nint main() { return 0; }\n", "c")
+    assert ("main", "main", "function") in symbols
+    assert ("make", "make", "function") in symbols
+
+
+def test_cpp_treesitter_extracts_class_method_and_qualified():
+    symbols = _tree_sitter_symbols(
+        "class User { public: void authenticate() {} };\n"
+        "void User::login() {}\n"
+        "int main() { return 0; }\n",
+        "cpp",
+    )
+    assert ("User", "User", "class") in symbols
+    assert ("authenticate", "User.authenticate", "method") in symbols
+    assert ("login", "User.login", "method") in symbols
+    assert ("main", "main", "function") in symbols
+
+
+def test_ruby_treesitter_extracts_class():
+    symbols = _tree_sitter_symbols("class User\n  def authenticate\n  end\nend\n", "ruby")
+    assert ("User", "User", "class") in symbols
+    assert ("authenticate", "User.authenticate", "method") in symbols
+
+
+def test_cpp_treesitter_nested_qualified_and_declarator_forms():
+    symbols = _tree_sitter_symbols(
+        "void A::B::f() {}\n"
+        "int& getRef() { static int v; return v; }\n"
+        "int (main)() { return 0; }\n"
+        "int (*getFn())() { return nullptr; }\n"
+        "class User { public: ~User() {} };\n",
+        "cpp",
+    )
+    assert ("f", "A.B.f", "method") in symbols
+    assert ("getRef", "getRef", "function") in symbols
+    assert ("main", "main", "function") in symbols
+    assert ("getFn", "getFn", "function") in symbols
+    assert ("~User", "User.~User", "method") in symbols
+    global_symbols = _tree_sitter_symbols(
+        "int ::f() { return 1; }\nvoid ::User::login() {}\n", "cpp"
+    )
+    assert ("f", "f", "function") in global_symbols
+    assert ("login", "User.login", "method") in global_symbols
