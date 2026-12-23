@@ -76,6 +76,166 @@ def test_durable_memory_verified_status_and_evidence(db, project):
     )
 
 
+def _fts_reference_ids(
+    db, expression, candidate_limit, repo_id, language, framework, path, documentation
+):
+    """The pre-restructure full-join keyword query (t12 Fix 2 oracle)."""
+    sql = "SELECT c.id,bm25(chunks_fts) relevance FROM chunks_fts JOIN knowledge_chunks c ON c.id=chunks_fts.rowid JOIN knowledge_documents d ON d.id=c.document_id JOIN files f ON f.id=d.file_id WHERE chunks_fts MATCH ?"
+    args = [expression]
+    if repo_id is not None:
+        sql += " AND d.repository_id=?"
+        args.append(repo_id)
+    if language:
+        sql += " AND f.language=?"
+        args.append(language)
+    if framework:
+        sql += " AND EXISTS(SELECT 1 FROM frameworks fw WHERE fw.repository_id=d.repository_id AND fw.name=?)"
+        args.append(framework)
+    if path:
+        sql += " AND instr(f.path,?)>0"
+        args.append(path)
+    if documentation:
+        sql += " AND d.kind='documentation'"
+    sql += " ORDER BY relevance LIMIT ?"
+    args.append(candidate_limit)
+    return [row["id"] for row in db.rows(sql, tuple(args))]
+
+
+def _fts_corpus(db, sandbox):
+    """Mixed corpus with corpus-sized match sets for common terms."""
+    from jxpi.registry import Registry
+
+    root = sandbox / "fts"
+    (root / "pkg_a").mkdir(parents=True)
+    (root / "pkg_b").mkdir()
+    for i in range(240):
+        repeats = "value " * (i % 5 + 1)
+        filler = " ".join(f"word{j}" for j in range(i % 13))
+        pkg = "pkg_a" if i % 2 == 0 else "pkg_b"
+        (root / pkg / f"mod_{i}.py").write_text(
+            f"def fn_{i}(value):\n    # {repeats}render {filler}\n    return value + {i}\n"
+        )
+    for i in range(30):
+        # Byte-identical files: exact bm25 ties straddling limits.
+        (root / "pkg_a" / f"tie_{i}.py").write_text(
+            "def tie(value):\n    # value value render\n    return value\n"
+        )
+    for i in range(30):
+        (root / f"lib_{i}.rs").write_text(
+            f"pub fn rs_{i}(value: i32) -> i32 {{ value + {i} }} // render value\n"
+        )
+    for i in range(20):
+        (root / f"doc_{i}.md").write_text(f"# Doc {i}\nvalue render return guide {i}\n")
+    repo = Registry(db).register(root)
+    Indexer(db).scan(repo["id"], embeddings=False)
+
+    web = sandbox / "fts-web"
+    web.mkdir()
+    (web / "pyproject.toml").write_text('[project]\nname="web"\ndependencies=["fastapi>=0.1"]\n')
+    for i in range(40):
+        (web / f"web_{i}.py").write_text(f"def web_{i}(value):\n    return value + {i}  # render\n")
+    web_repo = Registry(db).register(web)
+    Indexer(db).scan(web_repo["id"], embeddings=False)
+    return repo, web_repo
+
+
+def test_fts_score_first_matches_full_join(db, sandbox, monkeypatch):
+    # t12 Fix 2 differential: with the over-fetch forced small so
+    # truncation, survivors, and fallback all engage on a modest
+    # corpus, score-first ids+order equal the full-join oracle for
+    # every filter combination.
+    import jxpi.retrieval as retrieval_module
+
+    repo, web_repo = _fts_corpus(db, sandbox)
+    retrieval = Retrieval(db)
+    # Common-term coverage: "value" matches most chunks in the corpus.
+    total_chunks = db.rows("SELECT count(*) n FROM knowledge_chunks")[0]["n"]
+    value_matches = db.rows(
+        "SELECT count(*) n FROM chunks_fts WHERE chunks_fts MATCH ?", ('"value"',)
+    )[0]["n"]
+    assert value_matches > total_chunks // 2
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_FACTOR", 2)
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_MIN", 40)
+
+    combos = [
+        (None, None, None, None, False),
+        (repo["id"], None, None, None, False),
+        (web_repo["id"], None, None, None, False),
+        (None, "python", None, None, False),
+        (None, "rust", None, None, False),
+        (None, None, "FastAPI", None, False),
+        (None, None, None, "pkg_a", False),
+        (None, None, None, None, True),
+        (repo["id"], "python", None, "pkg_b", False),
+        (None, "python", "FastAPI", None, False),
+        (repo["id"], "rust", None, None, True),
+        (None, "markdown", None, "doc_1", True),
+    ]
+    for expression in ('"value" OR "render"', '"value"', '"render" OR "return" OR "guide"'):
+        for candidate_limit in (10, 50):
+            for repo_id, language, framework, path, documentation in combos:
+                got = retrieval._fts_candidate_ids(
+                    expression, candidate_limit, repo_id, language, framework, path, documentation
+                )
+                want = _fts_reference_ids(
+                    db,
+                    expression,
+                    candidate_limit,
+                    repo_id,
+                    language,
+                    framework,
+                    path,
+                    documentation,
+                )
+                assert got == want, (
+                    expression,
+                    candidate_limit,
+                    repo_id,
+                    language,
+                    framework,
+                    path,
+                    documentation,
+                )
+
+
+def test_fts_search_identical_with_forced_fallback(db, sandbox, monkeypatch):
+    # End-to-end: search() results (ids, order, scores) are the same
+    # whether the score-first path or the forced full-join fallback
+    # produced the candidates.
+    import jxpi.retrieval as retrieval_module
+
+    repo, _web_repo = _fts_corpus(db, sandbox)
+    retrieval = Retrieval(db)
+    searches = [
+        ("value render", {}),
+        ("value render", {"repository": repo["id"]}),
+        ("value render", {"language": "rust"}),
+        ("value render", {"language": "python", "path": "pkg_a"}),
+        ("value render guide", {"documentation": True}),
+        ("value render", {"framework": "FastAPI"}),
+    ]
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_FACTOR", 2)
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_MIN", 40)
+    fast = [
+        [
+            (hit["file_path"], hit["start_line"], hit["score"])
+            for hit in retrieval.search(q, mode="keyword", limit=10, **kw)
+        ]
+        for q, kw in searches
+    ]
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_FACTOR", 1)
+    monkeypatch.setattr(retrieval_module, "_FTS_OVER_FETCH_MIN", 1)
+    forced = [
+        [
+            (hit["file_path"], hit["start_line"], hit["score"])
+            for hit in retrieval.search(q, mode="keyword", limit=10, **kw)
+        ]
+        for q, kw in searches
+    ]
+    assert fast == forced
+    assert all(fast)
+
+
 def test_backup_restore_and_cross_project(db, project, sandbox):
     from jxpi.registry import Registry
 

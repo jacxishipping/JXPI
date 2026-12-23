@@ -122,11 +122,22 @@ def tool_definitions(service: Service) -> dict:
         return rows[a.offset : a.offset + a.limit]
 
     def symbols(a):
-        return service.retrieval.symbols(a.query, a.repository, a.limit, a.offset)
+        # D1-A: symbol search returns one grouped entry per
+        # (repository, qualified name) with locations attached
+        # (capped per group and in total; see retrieval SEC-A caps,
+        # labelled locations_total/locations_truncated per entry).
+        return service.retrieval.symbols(a.query, a.repository, a.limit, a.offset, grouped=True)
 
     def one_symbol(a, classes=False):
+        # get_symbol groups decl/def locations; get_class stays flat
+        # (class declarations are queried per location).
         return service.retrieval.symbols(
-            a.symbol, a.repository, a.limit, a.offset, kind="class" if classes else None
+            a.symbol,
+            a.repository,
+            a.limit,
+            a.offset,
+            kind="class" if classes else None,
+            grouped=not classes,
         )
 
     def traversal(a, direction=None, kinds=None):
@@ -196,7 +207,12 @@ def tool_definitions(service: Service) -> dict:
             MemorySearch,
             symbols,
             False,
-            "Search declarations across one or all repositories.",
+            "Search declarations across one or all repositories. Results are "
+            "grouped: one entry per (repository, qualified name) with a "
+            "locations list (decl/def and overloads stay distinct), capped "
+            "at 50 locations per group and 500 per page; each entry labels "
+            "locations_total, locations_returned and locations_truncated. "
+            "limit bounds groups.",
         ),
         "semantic_search": (
             Search,
@@ -220,13 +236,17 @@ def tool_definitions(service: Service) -> dict:
             SymbolQuery,
             one_symbol,
             False,
-            "Retrieve indexed symbol signatures with freshness.",
+            "Retrieve indexed symbol signatures with freshness, grouped one "
+            "entry per (repository, qualified name) with a locations list "
+            "capped at 50 per group and 500 per page; entries label "
+            "locations_total, locations_returned and locations_truncated.",
         ),
         "get_class": (
             SymbolQuery,
             lambda a: one_symbol(a, True),
             False,
-            "Retrieve class declarations.",
+            "Retrieve class declarations (flat, one row per location; unlike "
+            "search_symbols/get_symbol this is not grouped).",
         ),
         "find_callers": (
             Traverse,

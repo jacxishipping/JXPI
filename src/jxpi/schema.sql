@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS architecture_components(id INTEGER PRIMARY KEY,reposi
 CREATE TABLE IF NOT EXISTS architecture_relationships(id INTEGER PRIMARY KEY,repository_id INTEGER NOT NULL REFERENCES repositories ON DELETE CASCADE,file_id INTEGER REFERENCES files ON DELETE CASCADE,source TEXT NOT NULL,target TEXT NOT NULL,kind TEXT NOT NULL,line INTEGER NOT NULL,confidence REAL NOT NULL,details TEXT NOT NULL DEFAULT '{}',UNIQUE(repository_id,file_id,source,target,kind,line));
 CREATE INDEX IF NOT EXISTS graph_source ON architecture_relationships(repository_id,source);
 CREATE INDEX IF NOT EXISTS graph_target ON architecture_relationships(repository_id,target);
+CREATE INDEX IF NOT EXISTS graph_kind ON architecture_relationships(repository_id,kind,file_id);
 CREATE TABLE IF NOT EXISTS documentation(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL UNIQUE REFERENCES files ON DELETE CASCADE,title TEXT NOT NULL,kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS configuration_items(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,name TEXT NOT NULL,kind TEXT NOT NULL,line INTEGER NOT NULL,UNIQUE(file_id,name,line));
 CREATE TABLE IF NOT EXISTS tests(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,symbol_id INTEGER REFERENCES symbols ON DELETE CASCADE,name TEXT NOT NULL,framework TEXT NOT NULL,line INTEGER NOT NULL);
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS bug_reports(id INTEGER PRIMARY KEY,investigation_id I
 CREATE TABLE IF NOT EXISTS solutions(id INTEGER PRIMARY KEY,investigation_id INTEGER NOT NULL REFERENCES investigations ON DELETE CASCADE,approach TEXT NOT NULL,tests TEXT NOT NULL,verified INTEGER NOT NULL CHECK(verified IN (0,1)));
 CREATE TABLE IF NOT EXISTS architecture_decisions(id INTEGER PRIMARY KEY,repository_id INTEGER REFERENCES repositories ON DELETE CASCADE,title TEXT NOT NULL,context TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('Proposed','Accepted','Deprecated','Superseded')),details TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS knowledge_documents(id INTEGER PRIMARY KEY,repository_id INTEGER NOT NULL REFERENCES repositories ON DELETE CASCADE,file_id INTEGER REFERENCES files ON DELETE CASCADE,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,source_hash TEXT,created_at TEXT NOT NULL,UNIQUE(file_id,kind));
+CREATE INDEX IF NOT EXISTS docs_repo_kind ON knowledge_documents(repository_id,kind);
 CREATE TABLE IF NOT EXISTS knowledge_chunks(id INTEGER PRIMARY KEY,document_id INTEGER NOT NULL REFERENCES knowledge_documents ON DELETE CASCADE,ordinal INTEGER NOT NULL,start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,body TEXT NOT NULL,content_hash TEXT NOT NULL,UNIQUE(document_id,ordinal));
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(body,content=knowledge_chunks,content_rowid=id,tokenize='unicode61');
 CREATE TRIGGER IF NOT EXISTS chunk_insert AFTER INSERT ON knowledge_chunks BEGIN INSERT INTO chunks_fts(rowid,body) VALUES(new.id,new.body); END;

@@ -9,7 +9,9 @@ a Linux session on 2026-12-18 at commit
 `bd55dcfa693126d133dbccd5b262dff8b2e16a86`, including a permissions fix made
 during that Linux work, a separate scratch Tree-sitter runtime check the
 same day, and follow-up extraction fixes executed on Linux on 2026-12-19
-(run-005) and 2026-12-21 (run-006, base `dcfd98b`; run-007, base `279f44a`)
+(run-005) and 2026-12-21 (run-006, base `dcfd98b`; run-007, base `279f44a`;
+run-008, base `656b3d1`, executed 2026-12-21 to 2026-12-23 including the
+run-010 incremental-resolution extension)
 (see "Linux validation").
 
 ## Environment (Windows, original session)
@@ -573,6 +575,248 @@ absent, except where an error-tree sample is noted.
   DB size identical (1,245,184 B), RSS unchanged. Synthetic
   workload, shared VM — not a monorepo claim.
 
+### Redaction bound, extraction residuals, cross-file classification and monorepo scale (2026-12-21 to 2026-12-23, run-008 + run-010 extension)
+
+The bounded limitations listed at the end of the run-007
+section above that are fixable locally (H1–H12) are
+addressed in the accompanying change, together with
+cross-file namespace/class classification (D1-B), `.h`
+content sniffing, query-layer decl/def grouping (D1-A),
+synthetic monorepo scale verification at 50k files (V1),
+and — after the one-file rescan budget failed as written —
+incremental graph resolution (the run-010 extension,
+executed inside this unlanded tree) plus two additive
+kind indexes. Base is merged `main` at `656b3d1` (PR #3).
+The parser revision is bumped to `jxpi-5`, so the first
+rescan of an existing index reparses every file once;
+C/C++ files additionally carry a `;scopes-<hash>` revision
+suffix so a changed repo-level scope set reparses exactly
+the C/C++ subset. Schema stays v2: the two indexes
+(`graph_kind` on
+`architecture_relationships(repository_id, kind, file_id)`,
+`docs_repo_kind` on
+`knowledge_documents(repository_id, kind)`) are additive,
+created idempotently by `migrate()` with no version bump
+(first open after upgrade needs write access; the one-time
+build is ~58 s at 50k files and concurrent openers wait
+with a bounded retry instead of failing). D2 (name-cap
+prefix linkage beyond 64 ancestors) is accepted as a bound
+with no code; D3 (Python attribute constants, `self.FOO`)
+is deferred with no code in this run. The gated items'
+status is unchanged: schema v3 (same-line overloads),
+neural embeddings, and Windows/macOS verification were
+not executed.
+
+- **Body-scale redaction bounded (H1, OBS-6 closed).**
+  The unquoted-secret regex and the quoted pattern
+  (`SECRET_PATTERNS[3]`) are replaced in `redact()` by
+  line-based manual matchers that reuse every existing
+  guard unchanged; the regexes remain only as a frozen
+  equivalence reference and are never applied to
+  untrusted-length text (see Known limitations for the
+  retained-pattern caveat). The 64 KB contiguous keyword
+  run that took 18.1 s on `656b3d1` now redacts in
+  ~3 ms; 256 KB in ~12 ms (linear). Equivalence against
+  the base implementation: 46,734 committed fuzz cases
+  with 0 mismatches, plus independent QA (30,000 cases)
+  and security (60,000 cases) fuzzing, all 0 mismatches.
+- **JS/TS residuals (H2/H3/H6/H7).** CommonJS export
+  roots shadowed by a top-level binding (`const exports`,
+  `let module`, import/function/class shadows, including
+  destructuring and `var`/assignment forms) emit nothing
+  for that root, file-wide and order-independent; legit
+  unbound roots are unchanged. Parameter-property fields
+  require class ancestry: object-literal `constructor`
+  methods emit no bare field, and anonymous class
+  expressions qualify fields by their direct binding name
+  or suppress them. String-named and literal-computed
+  class/interface fields extract with the same name text
+  as the method path (`C.'str-name'`); non-literal
+  computed names and index signatures still extract
+  nothing (no static name exists). A `function_declaration`
+  inside a class static block is kind `function`
+  (`C.sf`), matching arrow bindings in the same block.
+- **Rust and Ruby residuals (H4/H8).** Top-level and
+  mod-level `const`/`static` emit as `constant` and
+  `type` as `type`, scope-qualified (`MAX`, `m.INNER`,
+  `S`); fn-local items stay unemitted. Ruby
+  `singleton_class` pushes an owner scope from its value:
+  `class << obj` yields `obj.via_obj`, `class << self`
+  is unchanged, constant/scope-resolution values compose.
+- **C++ residuals (H5/H9/H10/H11).** `friend class F;`
+  forwards emit a forward `class` symbol that dedups
+  against an in-file definition. Array parameters
+  normalise to their adjusted pointer form in the
+  prototype dedup key (single- and multi-dimensional,
+  qualifiers preserved), so array/pointer proto-def
+  pairs dedup to one; dedup stays fail-safe where
+  spellings differ beyond the rules. The dedup key folds
+  enclosing template-specialisation arguments, so the
+  primary `Box.get` and both specialisation members
+  (`Box<int>`, `Box<double>`) survive as distinct
+  locations. The doubled-head declarator
+  `S ::S::make()` extracts as `S.make` (repeated-path
+  rule); constructors and forms with a real return type
+  are untouched.
+- **Python `__all__` (H12).** Module-scope `__all__`
+  (assignment and annotated) emits as a `constant`.
+  Other dunders, attribute constants (`self.FOO`, D3),
+  and lowercase annotated variables stay outside the
+  constant model.
+- **Cross-file classification (D1-B) and `.h` sniff.**
+  Pass 1 collects namespace/class scope paths repo-wide
+  (sidecar `scope-cache.json` in the 0700 storage root,
+  keyed by content hash + parser revision); pass 2 parses
+  C/C++ files against the union, so a header-declared
+  namespace free function defined in a `.cpp` classifies
+  `function` and class members classify `method` in both
+  files. Decl/def duplicates both survive as legitimate
+  locations (D1-A grouping below). Bounds, all labelled
+  in job details when they trip: 5,000 scope paths per
+  file, stored paths capped at 1024 chars, 200,000-entry
+  and 48 MiB union caps with fallback to per-file scopes,
+  48 MiB cumulative retained-entry bound (retention
+  dropped and re-collected next scan; classification
+  stays exact via the in-memory union), 64 MiB sidecar
+  bound on load and write (oversize is a cache miss,
+  never a crash; deeply nested sidecar JSON likewise).
+  `.h` files are content-sniffed (C++ markers → `cpp`,
+  else `c`, with a grammar-error fallback rule over a
+  256 KB cap) instead of always routing to C.
+- **Grouped symbol locations (D1-A).** MCP
+  `search_symbols`/`get_symbol` group by
+  `(repository_id, qualified_name)` with locations never
+  merged; `get_class` and CLI `symbol` stay flat (the
+  asymmetry is documented in the tool descriptions).
+  Locations are capped at 50 per group and 500 per page,
+  labelled per entry (`locations_total`,
+  `locations_returned`, `locations_truncated`); every
+  group keeps at least one location, `kinds` describes
+  the whole (kind-filtered) group including truncated
+  locations, and freshness reads cover retained
+  locations only. The caps bound response size and
+  freshness work, not the underlying group scan.
+- **Incremental graph resolution (run-010 extension).**
+  A one-file change no longer rebuilds the whole
+  relationship graph: the affected neighbourhood (seed
+  files plus importers whose candidate union intersects
+  the seed) is rebuilt, with exactness guards (stray
+  IMPLEMENTS rows, majority-of-rows/files thresholds,
+  computation/incremental failure, and the crash guard
+  all fall back to a full rebuild in the same
+  transaction). Proven by a 2,000-step mutation fuzz
+  against from-scratch rebuilds with zero mismatches
+  (relationships/symbols/files/directories/languages/
+  grouped hashes compared after every mutation; every
+  step resolved incrementally, so full-fallback
+  equivalence rests on the named fallback tests) and by
+  baseline hashes identical across the extension and
+  both security return loops (124/124 sha256 fields).
+  Relationship sets are identical to full resolve;
+  presentation order can churn in importer-heavy states
+  (Architecture top-40 was 40/40 against same-DB full
+  resolve; traverse truncation swaps only on high-degree
+  unresolved nodes) — accepted explicitly for this run.
+  The directories table is rebuilt only when the path
+  set can have shrunk or after a crash/initial scan
+  (see Known limitations for the external-corruption
+  caveat and its force-scan repair).
+- **Scale verification (V1, synthetic).** Deterministic
+  mixed-language corpora (seed 20261221) at 2k/10k/50k
+  files on this VM class (1.5 shared CPUs, slow virtual
+  disk, workers = 1 under the quota cap). Final 50k
+  numbers: initial scan 421.8 s, per-file median
+  **4.371 ms** (bar ≤5 ms, as written), fitted exponent
+  **1.028**, unchanged rescan ratio **0.338**, one-file
+  rescan median **1.4325×** unchanged over 3 warm pairs
+  (bar ≤1.5×, as written; pairs 1.4812/1.4325/1.3295),
+  keyword/FTS warm p95 **88.2 ms**, LSA warm p95
+  **383.3 ms**, peak RSS **304.9 MiB**, 0 scan errors,
+  50,000/50,000 spot symbols, decl/def kind agreement.
+  Two criteria were changed during the run and are
+  reported as changed, never as the original bar: the
+  rescan budget was re-ratified 40% → 60% in the design
+  phase on calibration evidence (the final 0.338 passes
+  the original 40% as well), and the FTS budget is
+  measured as the median of 3 rounds' p95 in warm
+  conditions (protocol fixed before the loop-2
+  measurement; cold first-execution values are recorded
+  separately in the run evidence and are much higher —
+  first-touch page faults). The one-file and per-file
+  budgets pass as originally written, after two return
+  loops, the run-010 extension, an authorized index
+  amendment, and a final remediation loop; the full
+  failure history (per-file 9.20 ms, FTS 182.4 ms,
+  one-file warm 1.64× → 1.774× → 1.5424× → 1.4325×,
+  including an index-induced FTS planner regression to
+  191.6 ms fixed by pinning the filter-join order with
+  `CROSS JOIN` while keeping the index) is in the run
+  evidence. Synthetic corpus caveat: uniform small
+  files, corpus-sized FTS match sets, and an affected
+  set of 1 for the one-file protocol (the corpus has no
+  imports/inheritance), so these are observed scaling
+  behaviours on this VM class, not a universal
+  monorepo guarantee.
+- **Suite counts.** Base `656b3d1`: 188 passed with
+  parsers; 51 passed + 137 skipped without. The last
+  full-suite run on this tree (after the e11
+  remediation) is **441 passed** with parsers and
+  **193 passed + 248 skipped** without. Two security/
+  review return loops since then added 24 + 11 tests
+  (targeted runs green in both configurations; baseline
+  hashes unchanged), so the expected final counts are
+  **476 passed** with parsers and **214 passed + 262
+  skipped** without — collection on the final tree
+  confirms 476 tests, and the full-suite re-run that
+  confirms the pass/skip split is the run's final
+  verification step, not yet executed at the time of
+  writing. Fail-before: the tests-first set failed
+  **74** on `656b3d1` with 61 guards passing by design;
+  re-checked independently on the grown file, **97
+  failed / 61 passed** (the 23 later tests all
+  fail-before, guards still exactly 61; 17 pass-on-base
+  tests are guards in substance but unmarked in name).
+  Symbol-loss diff on the JXPI tree itself:
+  `lost=[]`, `gained=[]` (822 symbols, pristine vs
+  current code); H7/H8/H11 intended kind/owner/name
+  corrections do not occur in this Python-only tree and
+  are pinned by regression tests. Ruff check and format
+  clean.
+- **Independent verdicts.** QA **PASS** (no blocking or
+  medium defects; four low items — guard naming,
+  directories external-corruption caveat, index-ensure
+  name-only check, H1 timing-guard level — the middle
+  two fixed or documented in the return loops below).
+  Security **FAIL, then PASS after two return loops**:
+  initial FAIL on grouped locations unbounded, per-parse
+  scope-union copy O(files × union), and scope-path
+  length amplification with an unbounded sidecar
+  (all Medium, all fixed with bound-asserting tests,
+  plus foreign-DB refusal, index-definition validation,
+  and DB mode re-tightening); re-audit FAIL narrowly on
+  cumulative scope-entry bytes across files and a
+  nested-sidecar crash (fixed with 48 MiB accounting,
+  bounded in-flight window, pre-serialization size
+  estimate, and cache-miss handling); final re-audit
+  **PASS**, with the sidecar load-parse peak assessed
+  Low/non-blocking (see Known limitations). Code review
+  **CHANGES-REQUIRED, then APPROVE** after the same
+  first return loop (union copy, grouped fetch/caps,
+  truncation limitation persisting across cache hits).
+  Redact equivalence was audited explicitly by both QA
+  and Security (above). Broken-syntax degradation
+  (confidence 0.4) is unchanged.
+- **Benchmark (250 files).** No regression beyond noise
+  vs base `656b3d1` in interleaved same-session pairs:
+  current faster on initial (0.746/0.685 s vs
+  0.867/0.837 s), unchanged (0.408/0.476 s vs
+  0.644/0.633 s), and one-file (0.352/0.365 s vs
+  0.513/0.546 s) scans; search medians bracket the base
+  (keyword ~7.9–8.1 ms, semantic ~9.7–9.8 ms, hybrid
+  ~11.5–11.7 ms); RSS ~53 MiB both; database
+  +36,864 B for the two kind indexes. Shared-VM
+  wall-clock contention caveat kept, as in run-007.
+
 ### Measured performance on Linux
 
 Same synthetic 250-file workload, different hardware (1.5 CPU / 6 GB VM), so
@@ -584,30 +828,83 @@ keyword **9.29 ms**, semantic **10.696 ms**, hybrid **13.033 ms**; peak RSS abou
 relative to the Windows figures reflect the different machine and workload
 conditions, not a platform claim.
 
+After run-008 (2026-12-23, same VM class, interleaved pairs against base
+`656b3d1`): 250-file initial scan **0.685–0.746 s**, unchanged
+**0.408–0.476 s** with zero vectors regenerated, one-file **0.352–0.365 s**
+with one vector regenerated; median keyword **7.9–8.1 ms**, semantic
+**9.7–9.8 ms**, hybrid **11.5–11.7 ms**; peak RSS about **53 MiB**;
+database **1,282,048 bytes** (+36,864 B for the two kind indexes).
+Synthetic 50k-file corpus (seed 20261221, workers = 1): initial scan
+**421.8 s**, per-file median **4.371 ms**, unchanged rescan **142.7 s**
+(ratio 0.338), one-file rescan median **1.4325×** unchanged over 3 warm
+pairs, keyword/FTS warm p95 **88.2 ms** (median of 3 rounds), LSA warm
+p95 **383.3 ms**, peak RSS **304.9 MiB**, 0 errors. Wall times on this
+VM are disk-state dominated (changed-file store CPU ~2.4 s vs wall
+54–67 s at 50k); ratios, exponents, and CPU splits are the portable
+findings. Synthetic workloads, shared VM — not a monorepo guarantee.
+
 ### Still untested
 
 - Pretrained neural embeddings: `sentence_transformers` not installed;
-  local LSA only.
-- Windows-only behavior (PowerShell installer, permanent-install WinError 5,
-  `.venv/Scripts/jxpi.exe`) was not reproduced on Linux, by design.
-- Large-monorepo performance: the benchmark is a bounded synthetic workload.
+  local LSA only. (Gated item, status unchanged by run-008.)
+- Windows/macOS behavior (PowerShell installer, permanent-install
+  WinError 5, `.venv/Scripts/jxpi.exe`, Watchdog backends there) was not
+  reproduced on Linux, by design. (Gated item, status unchanged.)
+- Real large-monorepo performance: run-008 verified a synthetic
+  50k-file corpus on this VM class (see above); a real monorepo with
+  import-heavy graph structure, larger files, and rarer search terms
+  remains unmeasured, as does schema v3 behaviour (gated, not executed).
 
 ### Known limitations from the Linux work
 
 - Tree-sitter extraction is syntax-level (`status="partial"`).
-  After run-007 (2026-12-21) the remaining bounded limitations
+  After run-008 (2026-12-23) the remaining bounded limitations
   are:
-  - A namespace free function whose namespace is declared only
-    in a header (not in the parsed file) may stay classified
-    `method` under the unknown-scope fallback; its qualified
-    name is still correct. Namespaces declared in-file
-    classify correctly. Fixing this needs cross-file
-    namespace knowledge and stays report-only.
+  - Cross-file classification is bounded by the D1-B scope
+    caps: scope paths longer than 1024 chars are not stored,
+    per-file collection caps at 5,000 paths, and past the
+    200,000-entry / 48 MiB union caps (or the 48 MiB
+    retained-entry bound) classification degrades to
+    per-file scopes or re-collection, always labelled in
+    job details; own-file scopes still classify. A
+    namespace declared only in a file the scan cannot read
+    as C/C++ therefore still leaves qualified definitions
+    under the unknown-scope fallback (`method`), with the
+    qualified name correct. Sidecar scope names are raw
+    identifiers, not redacted, inside the 0700 storage
+    root (not in DB backups): an identifier-shaped secret
+    used as a namespace/class name persists there
+    unredacted.
+  - The sidecar load still materializes the parsed JSON of
+    a ≤64 MiB file before byte accounting, so a crafted
+    sidecar's parse peak is only file-bounded (measured
+    worst shapes ~24–26× file size, extrapolated ~1.6 GB
+    at the cap). Assessed Low: the sidecar is JXPI-written
+    state in the 0700 storage root, JXPI-written sidecars
+    are retention-accounted ≤48 MiB, and post-parse
+    handling fail-softs (retention dropped, labelled,
+    classification exact, file untouched). A streaming
+    parser would bound the parse peak itself.
+  - `.h` sniffing is a heuristic: prefixed char literals
+    (`L'::'`, `u8'…'`) are not stripped, so a C header
+    containing one can sniff as C++ (language label plus a
+    C++ parse of a C header; the grammar-error fallback
+    still protects C-only syntax). Markers inside
+    line-continuation comments and `#if 0` blocks are
+    likewise visible to the sniffer. Every `.h` file is
+    grammar-parsed twice per rescan in pass 1 (sniff),
+    and every C/C++ file is read twice per scan.
   - Deduplication is per parsed file: cross-file
     declaration/definition pairs (prototype, specifier
     forward/definition, Rust file-module children in other
     files) both survive as symbols. Both locations are
-    legitimate; consumers can group by qualified name.
+    legitimate; MCP consumers get them grouped by
+    qualified name with locations capped at 50 per group
+    / 500 per page and truncation labelled (the 500 cap
+    fills in page order after a one-per-group floor, so
+    later groups can starve to one location; the caps
+    bound response size and freshness reads, not the
+    underlying group scan, which has no usable index).
   - Same-line overloads collapse to the first symbol: the
     schema `UNIQUE(file_id, qualified_name, start_line)`
     cannot store two same-line symbols with one qualified
@@ -619,7 +916,8 @@ conditions, not a platform claim.
     to `(file_id, qualified_name, start_line,
     start_column)`; `symbol_locations.column_number`
     already exists but is never populated) under the
-    destructive-migration gate.
+    destructive-migration gate. Gated item, status
+    unchanged by run-008.
   - Qualified-name composition is capped at the innermost
     64 ancestor segments plus the leaf and 1024
     characters. Beyond the cap, outermost scope segments
@@ -632,48 +930,35 @@ conditions, not a platform claim.
     pairs are both stored under the same capped name).
     Parent-prefix linkage for graph/DEFINES consumers is
     therefore best-effort beyond the cap; names with at
-    most 64 ancestors are exact (review finding M2).
-  - An object-literal method named `constructor` with a
-    modifier parameter emits a bare `field` on invalid
-    TypeScript (`const o = { constructor(private x: number)
-    {} }` yields field `x`): the parameter-property gate
-    matches the `method_definition` name without requiring
-    class ancestry. Parameter properties in anonymous
-    class expressions likewise emit bare field names.
-    Valid class constructors are unaffected (review
-    finding M1).
+    most 64 ancestors are exact. This bound is accepted
+    (run-008 D2): a fixed cap and exact prefix linkage
+    are mathematically incompatible beyond it, and no
+    consumer harm was demonstrated.
   - CommonJS extraction is contained to top-level
     `exports.<prop>`, `module.exports.<prop>`, and
-    `module.exports = <function>` with function values.
-    Root matching is lexical, so top-level shadow bindings
-    (`const exports = {}; exports.x = () => {}`) emit
-    false-positive export symbols. Deep chains
-    (`exports.x.y`), subscript/computed left-hand sides,
-    alias roots, nested-scope assignments,
+    `module.exports = <function>` with function values,
+    and shadowed roots now suppress emission file-wide.
+    Deep chains (`exports.x.y`), subscript/computed
+    left-hand sides, alias roots, nested-scope assignments,
     `Object.assign(exports, …)` as a binding, and
     destructuring re-exports stay unemitted.
-  - Rust associated types/constants emit only inside
-    trait/impl bodies (strict gate): top-level, mod-level,
-    and fn-local `const`/`type` items and all
-    `static_item`s stay unemitted.
-  - C++ friend class forwards (`friend class F;`) emit no
-    symbol: the grammar produces no specifier node for
-    them (pre-existing grammar gap), so the gate never
-    sees them.
-  - Body-scale secret redaction remains quadratic on
-    keyword-dense text (pre-existing, OBS-6): `redact()`
-    over whole files is dominated by the untouched
-    unquoted-secret pattern on long contiguous keyword
-    runs. Qualified-name inputs to redaction are capped
-    at 1024 characters and fast after the run-007
-    possessive fix, and the base behaviour is strictly
-    worse; run-007 does not extend this surface. A
-    follow-up should bound the remaining patterns with
-    equivalence tests.
-  - String-named and computed JS/TS field and signature
-    names, interface index signatures, object-literal
+  - Rust fn-local `const`/`type`/`static` items stay
+    unemitted (locals are outside the symbol model in
+    every language); top-level and mod-level items now
+    extract.
+  - The quadratic secret patterns remain importable
+    (`SECRET_PATTERNS[3]` and `UNQUOTED_SECRET_PATTERN`)
+    as the frozen equivalence reference, clearly commented
+    "do not apply to untrusted-length text"; `redact()`
+    skips pattern 3 by magic index (`index == 3`), so
+    reordering the tuple would silently re-enable the DoS
+    or skip a live pattern. No in-tree caller applies
+    them. Identity-based skipping is deferred hardening.
+  - Non-literal computed JS/TS names (`[Symbol.iterator]`
+    fields), interface index signatures, object-literal
     non-function `pair` values, and destructured/rest
-    parameter-property patterns extract no symbol.
+    parameter-property patterns extract no symbol (no
+    static name exists for the first two).
   - Two body definitions of one specifier name in a file
     are both kept fail-safe (primary template versus
     explicit specialisation share the stripped name
@@ -683,37 +968,63 @@ conditions, not a platform claim.
     foreign-package types in valid Go, so this is
     best-effort on invalid code. Unresolvable receivers
     stay bare methods.
-  - The Python constant model stays bounded: attribute
-    constants (`self.FOO`), lowercase annotated variables,
-    and annotated `__all__` exports extract no symbol.
-    The per-file scan guard covers `IntegrityError`
-    only by design; other storage faults abort CLI scans
-    visibly (the watcher survives them via its broader
-    `sqlite3.Error` catch), and the guard's
+  - The Python constant model stays bounded: module-scope
+    `__all__` now extracts, but attribute constants
+    (`self.FOO`, deferred as run-008 D3), other dunders
+    (`__version__`), and lowercase annotated variables
+    extract no symbol. The per-file scan guard covers
+    `IntegrityError` only by design; other storage faults
+    abort CLI scans visibly (the watcher survives them via
+    its broader `sqlite3.Error` catch), and the guard's
     `index_errors` text is schema-only identifiers
     inserted without a redaction pass (verified to carry
     no source text).
-  - A `function_declaration` inside a JS class static block
-    classifies as a method (`C.sf`); variable bindings in the
-    same block stay functions (`C.sa`).
-  - Ruby `class << obj` attributes its methods to the
-    enclosing class (`class << self` correctly yields
-    `C.via_sclass`).
   - Dedup normalisation is fail-safe where spellings differ
-    beyond its rules: array parameters (`int x[3]`) versus
-    pointer parameters (`int* x`) keep both symbols rather
-    than merging. East-const spellings merge correctly
+    beyond its rules: array parameters now normalise to
+    pointer form (including multi-dimensional), but other
+    spelling differences keep both symbols rather than
+    merging. East-const spellings merge correctly
     (qualifier collection is position-independent;
     QA-verified `const S&` declaration with `S const&`
     definition yields one symbol, while `const` versus
     non-`const` and `S&` versus `S&&` stay distinct).
+  - Incremental graph resolution is exact in relationship
+    set, but presentation order can churn in
+    importer-heavy states (rank churn; traverse truncation
+    swaps only on high-degree unresolved nodes). The
+    incremental resolver still loads all import rows
+    repo-wide (`all_imports`); an import-heavy 50k-file
+    repo's affected-computation price is unmeasured (the
+    synthetic corpus has no imports, so its affected set
+    is 1). The directories table is rebuilt only on
+    deletion/invalidation, initial, or post-crash scans:
+    a directories table corrupted outside the indexer is
+    not repaired by a modify-only scan, but is repaired
+    by the next deletion/invalidation/post-crash scan or
+    by a force scan (which re-stores every file and
+    re-adds every parent).
+  - Cold search latency: the first FTS/LSA execution
+    after a scan sequence or restart includes page-fault
+    warm-up of the ~1 GB 50k database (cold FTS median
+    1110.4 ms vs warm 88.2 ms in the final protocol);
+    warm values are the measured criterion. LSA exact
+    cosine search is linear in indexed chunks (p50
+    ~296–348 ms at 61,881 chunks; 500 ms breach projected
+    near ~85k chunks); no approximate vector index.
+  - Database storage amplification on crafted long-name
+    shapes is pre-existing and unchanged: a 259,620 B
+    source shape (four files, ~1000-char qualified names)
+    produced a 322 MB database + 20 MB sidecar, dominated
+    by indexes over long qualified names. Symbol/index
+    storage, not scope-entry memory; recorded for a
+    possible separate assessment.
   - Pathological nesting degrades per symbol, never
     file-wide, and stays linear: declarator/scope bounds
     (32), the namespace/class classification sets
-    (prefixes capped at depth 64 — beyond it,
-    qualified-scope classification falls back to `method`
-    while direct definitions are unaffected), the
-    qualified-name composition cap above, Ruby scope
+    (prefixes capped at depth 64 and 1024 chars — beyond
+    them, qualified-scope classification falls back to
+    `method` while direct definitions are unaffected),
+    the qualified-name composition cap above, Ruby scope
     segments (iterative, capped at 4096), stack-carried
     gate checks with no per-node parent walks, and a
     `MemoryError` handler that degrades the file to
@@ -722,23 +1033,25 @@ conditions, not a platform claim.
     nested Rust mods; 20,000 nested C++ structs) parse in
     about 1–2 s with name bytes bounded by
     symbols × 1024.
-  - Pre-existing grammar/error-tree residuals: a
-    global-qualified member definition with a class return
-    type absorbs the return type as a scope
-    (`S ::S::make()` → `S.S.make`; identical on `dcfd98b`, a
-    tree-sitter-cpp parse shape), and an unparenthesised Ruby
-    scope receiver (`def M::C.build`) misparses under the
-    pinned grammar to a `M.C` method at confidence 0.4 (the
-    parenthesised form extracts correctly). A class
-    specialisation member and its primary-template prototype
-    share the stripped qualified name (`Box.get`) and
-    deduplicate as one symbol.
+  - Pre-existing grammar/error-tree residuals: an
+    unparenthesised Ruby scope receiver
+    (`def M::C.build`) misparses under the pinned grammar
+    to a `M.C` method at confidence 0.4 (the parenthesised
+    form extracts correctly). `generator_function_declaration`
+    is never emitted (absent from the extraction node
+    kinds; report-only residual R8).
+  - `parser_revision(language)` ignores its argument
+    (every language shares `jxpi-5`, consistent as a cache
+    key, with the scope hash folded in for C/C++), and a
+    direct `parse()` consumer sees a stale Python revision
+    stamp that the indexer overwrites when storing.
   - Pretrained neural embeddings remain unverified: only
     the local LSA backend is tested, and verifying a
     neural model needs an approved model download (no
     download code exists). Windows/macOS behaviour,
     including the Watchdog backends there, remains
     unverified for lack of a host (see "Still untested").
+    Both gated items' status is unchanged by run-008.
 - `default_home()` now absolutizes an explicit `JXPI_HOME`
   override itself (`expanduser().absolute()`, run-006 F10);
   `absolute()` does not resolve symlinks, and storage
@@ -748,26 +1061,27 @@ conditions, not a platform claim.
   `LOCALAPPDATA` empty-value guard was reviewed by inspection
   only; no Windows host exercised it.
 
+
 ## Acceptance status
 
 | Capability | Implemented and tested here | Remaining limitation |
 | --- | --- | --- |
 | Initialization, registry, external SQLite, FTS5 | Yes | Permanent Windows LocalAppData location blocked (WinError 5); Linux external home exercised |
 | Multiple repositories and cross-project retrieval | Yes | Validation includes JXPI and an explicit sample fixture |
-| Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants and the `parse()`-exit same-line duplicate collapse after run-007 | Dynamic behavior and full type resolution remain incomplete; attribute/lowercase annotated constants stay outside the constant model |
+| Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants, the `parse()`-exit same-line duplicate collapse after run-007, and module-scope `__all__` after run-008 | Dynamic behavior and full type resolution remain incomplete; attribute/lowercase annotated constants stay outside the constant model |
 | Requested language classification | Yes | Rich language coverage requires more tested adapters |
-| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`), contained CommonJS assignment exports, Rust impl/trait methods, `mod` qualification and associated types/constants, and Go receiver-qualified methods extract after the 2026-12-19 and 2026-12-21 fixes (parser revision `jxpi-4`; **188 passed** with parsers) | Bounded syntax-level extraction (see "Known limitations"): header-only namespace functions may stay `method`, cross-file decl/def duplicates remain, same-line overloads collapse to first (DB UNIQUE limit; schema v3 design note exists), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap, CommonJS beyond the contained shapes unmapped with shadowed-root false positives, Rust top-level `const`/`type`/`static` unemitted, friend forwards unemitted (grammar gap), string/computed field names unmapped; not runtime tested on Windows |
+| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`, including string/literal-computed names after run-008), contained CommonJS assignment exports with shadowed-root suppression, Rust impl/trait methods, `mod` qualification, associated and top-level/mod-level `const`/`type`/`static`, Ruby singleton-owner scopes, C++ friend forwards, array-parameter and template-specialisation dedup, doubled-head declarators, cross-file namespace/class classification (D1-B) with `.h` content sniffing, and Go receiver-qualified methods extract after the 2026-12-19, 2026-12-21, and 2026-12-21–23 fixes (parser revision `jxpi-5`; last full suite **441 passed** with parsers, expected **476** after return-loop tests — final full re-run pending, see run-008 section) | Bounded syntax-level extraction (see "Known limitations"): cross-file classification bounded by scope caps with labelled per-file fallback, `.h` sniff heuristic (`L'::'` can mislabel a C header), cross-file decl/def duplicates remain (grouped with 50/500 location caps in MCP), same-line overloads collapse to first (DB UNIQUE limit; schema v3 gated, status unchanged), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap (accepted bound), CommonJS beyond the contained shapes unmapped, non-literal computed names and index signatures unmapped, `generator_function_declaration` unemitted; not runtime tested on Windows/macOS |
 | API/database extraction | Tested supported declarations | Comprehensive schemas, middleware, migrations and ORM relations remain partial |
 | Architecture reports with evidence | Yes, all 20 topics | Unknowns remain where evidence is insufficient |
 | Full-text and real semantic/hybrid search | Yes, LSA | Pretrained neural model not installed or tested |
 | Investigation and decision memory | Yes | Test verification is the saving agent's recorded assertion |
-| Incremental updates, recovery, polling, freshness | Yes — polling/reconciliation and Watchdog live `Observer` delivery both tested on Linux (`test_watcher_live_observer_create_modify_delete`: create/modify/delete reflected through debounce with `backend == "watchdog"`; per-file storage-failure guard and watcher `sqlite3.Error` survival tested) | Syntax-tree edit reuse not implemented; Watchdog backends on Windows/macOS unexercised |
+| Incremental updates, recovery, polling, freshness | Yes — polling/reconciliation and Watchdog live `Observer` delivery both tested on Linux (`test_watcher_live_observer_create_modify_delete`: create/modify/delete reflected through debounce with `backend == "watchdog"`; per-file storage-failure guard and watcher `sqlite3.Error` survival tested); incremental graph resolution after run-008/run-010 (affected-neighbourhood rebuild, 2,000-step mutation fuzz zero mismatches, full-rebuild fallbacks) | Syntax-tree edit reuse not implemented; presentation order can churn in importer-heavy states; externally corrupted `directories` repaired only by deletion/invalidation/post-crash/force scan; Watchdog backends on Windows/macOS unexercised |
 | Git metadata | Branch and dirty-source tests | Commit hash reading implemented; no user repository commits created |
 | MCP | All 39 tools exercised over stdio on Windows; 39 listed with a subset exercised on Linux | Data payloads use a validated JSON envelope rather than a distinct typed model for every result row |
 | Skill and global instruction policy | Bundle and isolated install verified | Live user installation blocked; Codex restart required afterward |
-| Security check and SQLite integrity | Passed on actual validation data | Pattern-based secret detection and process-tree listener audit have stated limits |
+| Security check and SQLite integrity | Passed on actual validation data; body-scale redaction linear after run-008 H1 (64 KB keyword run ~3 ms, equivalence fuzz 0 mismatches) | Pattern-based secret detection and process-tree listener audit have stated limits; retained quadratic patterns must not be applied to untrusted-length text (magic-index skip); sidecar scope names unredacted inside the 0700 storage root, load-parse peak Low |
 | Backups/restoration | Yes | Filesystem protection; no application-level encryption |
-| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix; relative `JXPI_HOME` absolutized in `default_home()` (`expanduser().absolute()`) after the 2026-12-21 run-006 fix; home-path handling unchanged in run-007 | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; storage validation still rejects in-repository and symlinked destinations |
+| Unix compatibility | Linux: Yes — executed (see "Linux validation"); empty/relative `XDG_DATA_HOME` ignored per the XDG spec after the 2026-12-19 fix; relative `JXPI_HOME` absolutized in `default_home()` (`expanduser().absolute()`) after the 2026-12-21 run-006 fix; home-path handling unchanged in run-007/run-008; DB file re-tightened to 0600 on every open after run-008 | macOS/BSD not exercised; Windows modes unchanged by the POSIX fix; directory/database permissions (0700/0600) verified on Linux after the fix above; storage validation still rejects in-repository and symlinked destinations |
 
 ## Finish the user-level installation
 

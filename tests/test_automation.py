@@ -206,6 +206,175 @@ def test_scan_atomic_batch_integrity_error_still_recovers_per_file(db, sandbox, 
     assert db.integrity()["ok"]
 
 
+def test_scan_commit_units_roll_back_only_the_uncommitted_tail(db, sandbox, monkeypatch):
+    # t12 Fix 1: scan commits every _COMMIT_BATCH_FILES files. With
+    # the cadence forced to 2, files a-d land in two committed units;
+    # an unguarded failure on f rolls back only the (e, f) unit.
+    # Earlier units persist, and the deletion sweep never runs on
+    # the partial seen_job state (the deleted file's row survives).
+    import jxpi.indexer as indexer_module
+
+    root = sandbox / "units"
+    root.mkdir()
+    names = ["a.py", "b.py", "c.py", "d.py", "e.py", "f.py"]
+    for name in names:
+        (root / name).write_text(f"def {name[0]}_v1():\n    return 1\n")
+    (root / "gone.py").write_text("def gone_v1():\n    return 1\n")
+    repo = Registry(db).register(root)
+    indexer = Indexer(db)
+    indexer.scan(repo["id"], embeddings=False)
+
+    for name in names:
+        (root / name).write_text(f"def {name[0]}_v2():\n    return 2\n")
+    (root / "gone.py").unlink()
+
+    monkeypatch.setattr(indexer_module, "_COMMIT_BATCH_FILES", 2)
+    original = indexer._store
+
+    def crash(conn, repo_, job, path, *args, **kwargs):
+        original(conn, repo_, job, path, *args, **kwargs)
+        if path == "f.py":
+            raise RuntimeError("forced transaction interruption")
+
+    monkeypatch.setattr(indexer, "_store", crash)
+    with pytest.raises(RuntimeError):
+        indexer.scan(repo["id"], embeddings=False)
+    monkeypatch.undo()
+
+    for name in ["a.py", "b.py", "c.py", "d.py"]:
+        assert _file_symbols(db, name) == {f"{name[0]}_v2"}, name
+    for name in ["e.py", "f.py"]:
+        assert _file_symbols(db, name) == {f"{name[0]}_v1"}, name
+    # Sweep never ran: the deleted file's row is still indexed.
+    assert db.rows("SELECT * FROM files WHERE path='gone.py'")
+    job = db.rows("SELECT status FROM index_jobs ORDER BY id DESC LIMIT 1")[0]
+    assert job["status"] == "failed"
+    assert db.integrity()["ok"]
+
+    # Recovery: the next scan applies e/f and sweeps gone.py.
+    result = indexer.scan(repo["id"], embeddings=False)
+    assert result["errors"] == 0, result
+    assert _file_symbols(db, "e.py") == {"e_v2"}
+    assert _file_symbols(db, "f.py") == {"f_v2"}
+    assert not db.rows("SELECT * FROM files WHERE path='gone.py'")
+
+
+def _index_state(db, repository_id):
+    """Comparable index snapshot: per-file hash + symbols, directories."""
+    files = {
+        row["path"]: row["content_hash"]
+        for row in db.rows(
+            "SELECT path,content_hash FROM files WHERE repository_id=?", (repository_id,)
+        )
+    }
+    symbols = {}
+    for row in db.rows(
+        "SELECT f.path,s.qualified_name,s.kind FROM symbols s "
+        "JOIN files f ON f.id=s.file_id WHERE f.repository_id=?",
+        (repository_id,),
+    ):
+        symbols.setdefault(row["path"], set()).add((row["qualified_name"], row["kind"]))
+    directories = {
+        row["path"]
+        for row in db.rows("SELECT path FROM directories WHERE repository_id=?", (repository_id,))
+    }
+    chunks = db.rows(
+        "SELECT count(*) n FROM knowledge_chunks c JOIN knowledge_documents d "
+        "ON d.id=c.document_id WHERE d.repository_id=?",
+        (repository_id,),
+    )[0]["n"]
+    return files, symbols, directories, chunks
+
+
+def test_interrupted_scan_resumes_to_uninterrupted_state(db, sandbox, monkeypatch):
+    # t12 Fix 1 durability proof (a): a scan interrupted after at
+    # least one commit unit, then re-run, converges to exactly the
+    # state of an uninterrupted scan of the same tree. The dead job
+    # is marked interrupted, the recovery job complete.
+    import shutil
+
+    import jxpi.indexer as indexer_module
+    from jxpi.config import Settings
+    from jxpi.db import Database
+
+    def build(root):
+        (root / "pkg").mkdir(parents=True)
+        for name in ["a", "b", "c", "d", "e", "f"]:
+            (root / f"{name}.py").write_text(f"def {name}_v1():\n    return 1\n")
+        (root / "pkg" / "g.py").write_text("def g_v1():\n    return 1\n")
+        (root / "gone.py").write_text("def gone_v1():\n    return 1\n")
+
+    def mutate(root):
+        for name in ["a", "b", "c", "d", "e", "f"]:
+            (root / f"{name}.py").write_text(f"def {name}_v2():\n    return 2\n")
+        (root / "pkg" / "g.py").write_text("def g_v2():\n    return 2\n")
+        (root / "pkg" / "h.py").write_text("def h_v2():\n    return 2\n")
+        (root / "gone.py").unlink()
+
+    # Reference: uninterrupted.
+    ref_root = sandbox / "ref"
+    build(ref_root)
+    ref_db = Database(Settings(storage_dir=sandbox / "ref-data"))
+    ref_repo = Registry(ref_db).register(ref_root)
+    Indexer(ref_db).scan(ref_repo["id"], embeddings=False)
+    mutate(ref_root)
+    Indexer(ref_db).scan(ref_repo["id"], embeddings=False)
+    reference = _index_state(ref_db, ref_repo["id"])
+
+    # Interrupted: identical tree, crash in the last commit unit.
+    root = sandbox / "live"
+    shutil.copytree(sandbox / "ref", root)  # mutated tree; rebuild v1 first
+    # Restore v1 state, scan, then re-apply the same mutation.
+    (root / "gone.py").write_text("def gone_v1():\n    return 1\n")
+    (root / "pkg" / "h.py").unlink()
+    for name in ["a", "b", "c", "d", "e", "f"]:
+        (root / f"{name}.py").write_text(f"def {name}_v1():\n    return 1\n")
+    (root / "pkg" / "g.py").write_text("def g_v1():\n    return 1\n")
+    repo = Registry(db).register(root)
+    indexer = Indexer(db)
+    indexer.scan(repo["id"], embeddings=False)
+    first_job = db.rows("SELECT id FROM index_jobs ORDER BY id DESC LIMIT 1")[0]["id"]
+    mutate(root)
+
+    monkeypatch.setattr(indexer_module, "_COMMIT_BATCH_FILES", 2)
+    original = indexer._store
+
+    def interrupt(conn, repo_, job, path, *args, **kwargs):
+        original(conn, repo_, job, path, *args, **kwargs)
+        if path == "pkg/g.py":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(indexer, "_store", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        indexer.scan(repo["id"], embeddings=False)
+    monkeypatch.undo()
+
+    dead = db.rows("SELECT id,status FROM index_jobs ORDER BY id DESC LIMIT 1")[0]
+    assert dead["status"] == "interrupted"
+    # (b) Rolled-back tail files keep the first job's seen mark, not
+    # the dead job's; committed units carry the dead job's mark.
+    seen = {
+        row["path"]: row["seen_job"]
+        for row in db.rows("SELECT path,seen_job FROM files WHERE repository_id=?", (repo["id"],))
+    }
+    assert seen["a.py"] == dead["id"]
+    assert seen["f.py"] == dead["id"]
+    # The (pkg/g.py, pkg/h.py) unit rolled back: g keeps the first
+    # job's seen mark and last-good symbols; new file h is absent.
+    assert seen["pkg/g.py"] == first_job
+    assert _file_symbols(db, "pkg/g.py") == {"g_v1"}
+    assert "pkg/h.py" not in seen
+    # Sweep never ran: gone.py still indexed, no live file deleted.
+    assert "gone.py" in seen
+    assert db.integrity()["ok"]
+
+    result = indexer.scan(repo["id"], embeddings=False)
+    assert result["errors"] == 0, result
+    job = db.rows("SELECT status FROM index_jobs ORDER BY id DESC LIMIT 1")[0]
+    assert job["status"] == "complete"
+    assert _index_state(db, repo["id"]) == reference
+
+
 # --- run-007 G1 resilience (t06, tests first; design B4/B5) -----------------
 # Fault injection mirrors test_sql_usage_import_edges_and_atomic_failure:
 # _store delegates to the original (fully writing the file) and then raises
