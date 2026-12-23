@@ -310,12 +310,12 @@ def test_cpp_treesitter_nested_qualified_and_declarator_forms():
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi4():
+def test_parser_revision_is_jxpi5():
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("c")
-    assert revision.startswith("jxpi-4;"), revision
-    assert "jxpi-3" not in revision
+    assert revision.startswith("jxpi-5;"), revision
+    assert "jxpi-4" not in revision
 
 
 def test_rescan_reparses_when_parser_revision_changes(db, project):
@@ -329,7 +329,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
     )
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT id,parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-4"), file_row
+    assert file_row["parser_version"].startswith("jxpi-5"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -344,7 +344,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
         conn.execute("DELETE FROM symbols WHERE file_id=?", (file_row["id"],))
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-4"), file_row
+    assert file_row["parser_version"].startswith("jxpi-5"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -630,7 +630,11 @@ def test_js_private_field_arrow_verbatim():
     assert ("#priv", "C.#priv", "method") in symbols
 
 
-def test_js_string_and_computed_fields_skipped():
+def test_js_string_and_computed_fields_emit():
+    # run-008 H6 (B6) flips test_js_string_and_computed_fields_skipped:
+    # string and literal-computed field names resolve like method
+    # names (raw text, quotes/brackets kept); function-valued ones
+    # are methods, plain ones are fields.
     symbols = _tree_sitter_symbols(
         "class C {\n"
         "  'str' = () => 1;\n"
@@ -643,10 +647,21 @@ def test_js_string_and_computed_fields_skipped():
         "javascript",
     )
     assert ("ok", "C.ok", "method") in symbols
-    # run-007 G4: the name gate applies to plain fields too; a plain
-    # identifier-named field emits as kind "field".
+    assert ("'str'", "C.'str'", "method") in symbols
+    assert ("['comp']", "C.['comp']", "method") in symbols
+    # run-007 G4: a plain identifier-named field emits as kind "field".
     assert ("plainOk", "C.plainOk", "field") in symbols
-    assert {s[0] for s in symbols} == {"C", "ok", "plainOk"}
+    assert ("'plainStr'", "C.'plainStr'", "field") in symbols
+    assert ("['plainComp']", "C.['plainComp']", "field") in symbols
+    assert {s[0] for s in symbols} == {
+        "C",
+        "ok",
+        "plainOk",
+        "'str'",
+        "['comp']",
+        "'plainStr'",
+        "['plainComp']",
+    }
 
 
 def test_ts_type_only_and_declare_fields_emit_as_fields():
@@ -722,8 +737,11 @@ def test_ts_interface_property_signatures_are_fields():
     assert ("a", "I.a", "field") in symbols
     assert ("b", "I.b", "field") in symbols
     assert ("f", "I.f", "field") in symbols
-    # String-named signatures and index signatures never emit.
-    assert all(s[0] not in {"c-d", "key"} for s in symbols)
+    # run-008 H6 (B6): string-named property signatures emit as
+    # fields, mirroring string-named class methods; index
+    # signatures still never emit.
+    assert ("'c-d'", "I.'c-d'", "field") in symbols
+    assert all(s[0] != "key" for s in symbols)
 
 
 def test_tsx_arrow_bindings():
@@ -1319,6 +1337,9 @@ def test_cpp_template_scope_stripped_in_namespace():
 
 
 def test_cpp_template_scope_with_vector_argument():
+    """Run-008 B10 supersedes the run-007 expectation: the
+    Box<std::vector<int>> definition keys as that specialisation
+    and no longer drops the primary prototype, so both survive."""
     symbols = _tree_sitter_symbol_list(
         "template <typename T>\n"
         "struct Box {\n"
@@ -1328,7 +1349,7 @@ def test_cpp_template_scope_with_vector_argument():
         "cpp",
     )
     gets = [s for s in symbols if s[1] == "Box.get"]
-    assert gets == [("get", "Box.get", "method", 5)]
+    assert gets == [("get", "Box.get", "method", 3), ("get", "Box.get", "method", 5)]
 
 
 def test_cpp_template_specialisation_alongside_primary():
@@ -1737,9 +1758,11 @@ def test_rust_associated_types_and_consts():
     assert ("N", "MyBox.N", "constant") in symbols
 
 
-def test_rust_associated_gate_excludes_non_trait_impl():
-    """Guard: the B6 gate is strict; top-level/mod/fn-local consts and
-    type aliases (and statics) emit nothing, before and after."""
+def test_rust_item_gate_top_and_mod_emit_fn_local_excluded():
+    """Run-008 B4 supersedes the run-007 B6 exclusion for top-level
+    and mod-level items: const/static/type emit there (mod items
+    scope-qualified), while fn-local and foreign items stay
+    unemitted and the trait/impl associated gate is unchanged."""
     symbols = _tree_sitter_symbols(
         "const TOP: u32 = 1;\n"
         "type Alias = u32;\n"
@@ -1751,11 +1774,24 @@ def test_rust_associated_gate_excludes_non_trait_impl():
         "mod m {\n"
         "  pub const INMOD: u32 = 1;\n"
         "  pub type InMod = u32;\n"
-        "}\n",
+        "}\n"
+        'extern "C" { static ES: u32; }\n'
+        "trait T { const TC: u32; type TT; }\n"
+        "struct S;\n"
+        "impl S { const IC: u32 = 1; }\n",
         "rust",
     )
     assert ("f", "f", "function") in symbols
-    excluded = {"TOP", "Alias", "STAT", "LOCAL", "LocalAlias", "INMOD", "InMod"}
+    assert ("TOP", "TOP", "constant") in symbols
+    assert ("Alias", "Alias", "type") in symbols
+    assert ("STAT", "STAT", "constant") in symbols
+    assert ("INMOD", "m.INMOD", "constant") in symbols
+    assert ("InMod", "m.InMod", "type") in symbols
+    # Associated gate unchanged: trait/impl items still emit.
+    assert ("TC", "T.TC", "constant") in symbols
+    assert ("TT", "T.TT", "type") in symbols
+    assert ("IC", "S.IC", "constant") in symbols
+    excluded = {"LOCAL", "LocalAlias", "ES"}
     assert all(s[0] not in excluded for s in symbols)
 
 
@@ -1861,8 +1897,11 @@ def test_rust_associated_gate_deep_nesting_is_linear():
     symbols = _parse_rust_symbols(_nested_mods_source(5000, consts=True))
     elapsed = time.monotonic() - started
     assert elapsed < 5, f"deep const-gate parse took {elapsed:.2f}s"
-    # Mod-level consts are still gate-excluded at any depth.
-    assert all(s["kind"] != "constant" for s in symbols)
+    # Run-008 B4: mod-level consts emit at any depth, with capped
+    # qualified names, and the gate stays linear.
+    constants = [s for s in symbols if s["kind"] == "constant"]
+    assert len(constants) == 5000
+    assert all(len(s["qualified_name"]) <= 1024 for s in constants)
     # And the gate still admits trait items at depth, with capped names.
     symbols = _parse_rust_symbols(
         _nested_mods_source(200, leaf="trait Tr { const N: u32 = 1; type Item; }")

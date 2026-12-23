@@ -11,6 +11,32 @@ from .embeddings import Embeddings, tokens
 from .registry import Registry, git_state
 from .security import decode_source, digest, read_source, redact
 
+# t12 return loop (Fix 2): FTS score-first over-fetch. The keyword
+# branch scores inside chunks_fts first (no per-match joins), joins
+# only the survivors to apply document/file filters, and falls back
+# to the full-join query whenever the survivors could be incomplete.
+# run-010 e11: the survivor filter join uses CROSS JOIN to pin the
+# join order chunk-PK -> document-PK -> file-PK. With plain JOIN the
+# planner instead drives from docs_repo_kind (repository_id=?) and
+# scans every document in the repository per query (e10: FTS warm
+# p95 191.6 ms vs the 100 ms bar); CROSS JOIN is the same inner join
+# with a guaranteed order, so results are identical up to bm25 tie
+# order at a LIMIT boundary (planner-defined in both forms) and the
+# index stays for the arch-docs delete. The exhausted-over-fetch
+# fallback below also pins CROSS JOIN order (chunks_fts-driven) for
+# the same reason; it is not the pre-restructure plain-JOIN SQL.
+_FTS_OVER_FETCH_FACTOR = 8
+_FTS_OVER_FETCH_MIN = 1000
+# e12 SEC-A: grouped symbol locations are capped per group and in
+# total across the page, so ``limit`` (<=100 groups) bounds response
+# size and freshness file reads, not just group count. Truncation is
+# labelled per entry (locations_total / locations_returned /
+# locations_truncated); kinds still describe the whole group. The
+# total cap exceeds the maximum group limit, so every group on the
+# page keeps at least one location and group ranking is unchanged.
+_GROUPED_LOCATIONS_PER_GROUP = 50
+_GROUPED_LOCATIONS_TOTAL = 500
+
 
 class SearchHit(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -181,6 +207,92 @@ class Retrieval:
             parse_status=row["parse_status"],
         )
 
+    def _fts_candidate_ids(
+        self,
+        expression: str,
+        candidate_limit: int,
+        repo_id: int | None,
+        language: str | None,
+        framework: str | None,
+        path: str | None,
+        documentation: bool,
+    ) -> list[int]:
+        """Chunk ids for the keyword branch, in bm25 relevance order.
+
+        Score-first (t12 Fix 2): rank inside ``chunks_fts`` alone,
+        then join only the over-fetched survivors to apply the
+        document/file filters. Exactness: with no filters the FTS
+        query is the whole answer. With filters, survivors are the
+        best ``over_fetch`` matches by relevance; any match beyond
+        the over-fetch has relevance no better than every survivor
+        (equal under bm25 ties), so when at least
+        ``candidate_limit`` survivors pass the filters their top
+        ``candidate_limit`` equals the full-join result up to bm25
+        tie order at the boundary, which is planner-defined in
+        both forms. When fewer pass and the over-fetch was
+        exhausted (more matches may exist beyond it), fall back to
+        the full-join query with CROSS JOIN order pinned
+        (chunks_fts-driven), so results match the pre-restructure
+        query up to the same tie-order caveat.
+        """
+        clauses: list[str] = []
+        filter_args: list = []
+        if repo_id is not None:
+            clauses.append("d.repository_id=?")
+            filter_args.append(repo_id)
+        if language:
+            clauses.append("f.language=?")
+            filter_args.append(language)
+        if framework:
+            clauses.append(
+                "EXISTS(SELECT 1 FROM frameworks fw WHERE fw.repository_id=d.repository_id AND fw.name=?)"
+            )
+            filter_args.append(framework)
+        if path:
+            clauses.append("instr(f.path,?)>0")
+            filter_args.append(path)
+        if documentation:
+            clauses.append("d.kind='documentation'")
+        score_sql = (
+            "SELECT rowid AS id FROM chunks_fts WHERE chunks_fts MATCH ? "
+            "ORDER BY bm25(chunks_fts) LIMIT ?"
+        )
+        if not clauses:
+            rows = self.db.rows(score_sql, (expression, candidate_limit))
+            return [row["id"] for row in rows]
+        over_fetch = max(candidate_limit * _FTS_OVER_FETCH_FACTOR, _FTS_OVER_FETCH_MIN)
+        scored_ids = [row["id"] for row in self.db.rows(score_sql, (expression, over_fetch))]
+        passing: set[int] = set()
+        for start in range(0, len(scored_ids), 500):
+            batch = scored_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            sql = (
+                "SELECT c.id FROM knowledge_chunks c "
+                "CROSS JOIN knowledge_documents d ON d.id=c.document_id "
+                "CROSS JOIN files f ON f.id=d.file_id "
+                f"WHERE c.id IN ({placeholders})"
+            )
+            for clause in clauses:
+                sql += " AND " + clause
+            passing.update(row["id"] for row in self.db.rows(sql, tuple([*batch, *filter_args])))
+        survivors = [chunk_id for chunk_id in scored_ids if chunk_id in passing]
+        if len(survivors) >= candidate_limit:
+            return survivors[:candidate_limit]
+        if len(scored_ids) < over_fetch:
+            # Every match was scored; the filtered survivors are exact.
+            return survivors
+        # More matches may exist beyond the over-fetch: full-join
+        # query with CROSS JOIN pinning chunks_fts as the driver
+        # (same inner join; see the module header note).
+        sql = "SELECT c.id,bm25(chunks_fts) relevance FROM chunks_fts CROSS JOIN knowledge_chunks c ON c.id=chunks_fts.rowid CROSS JOIN knowledge_documents d ON d.id=c.document_id CROSS JOIN files f ON f.id=d.file_id WHERE chunks_fts MATCH ?"
+        args: list = [expression]
+        for clause in clauses:
+            sql += " AND " + clause
+        args.extend(filter_args)
+        sql += " ORDER BY relevance LIMIT ?"
+        args.append(candidate_limit)
+        return [row["id"] for row in self.db.rows(sql, tuple(args))]
+
     def search(
         self,
         query: str,
@@ -207,26 +319,17 @@ class Retrieval:
             terms = list(dict.fromkeys(tokens(query)))[:24]
             if terms:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-                sql = "SELECT c.id,bm25(chunks_fts) relevance FROM chunks_fts JOIN knowledge_chunks c ON c.id=chunks_fts.rowid JOIN knowledge_documents d ON d.id=c.document_id JOIN files f ON f.id=d.file_id WHERE chunks_fts MATCH ?"
-                args = [expression]
-                if repo_id is not None:
-                    sql += " AND d.repository_id=?"
-                    args.append(repo_id)
-                if language:
-                    sql += " AND f.language=?"
-                    args.append(language)
-                if framework:
-                    sql += " AND EXISTS(SELECT 1 FROM frameworks fw WHERE fw.repository_id=d.repository_id AND fw.name=?)"
-                    args.append(framework)
-                if path:
-                    sql += " AND instr(f.path,?)>0"
-                    args.append(path)
-                if documentation:
-                    sql += " AND d.kind='documentation'"
-                sql += " ORDER BY relevance LIMIT ?"
-                args.append(candidate_limit)
-                for rank, row in enumerate(self.db.rows(sql, tuple(args)), 1):
-                    candidates[row["id"]] = 1 / (40 + rank)
+                ordered_ids = self._fts_candidate_ids(
+                    expression,
+                    candidate_limit,
+                    repo_id,
+                    language,
+                    framework,
+                    path,
+                    documentation,
+                )
+                for rank, chunk_id in enumerate(ordered_ids, 1):
+                    candidates[chunk_id] = 1 / (40 + rank)
         if mode in {"hybrid", "semantic"}:
             for rank, (chunk, similarity) in enumerate(
                 self.embeddings.query(query, candidate_limit, repo_id), 1
@@ -288,27 +391,8 @@ class Retrieval:
         results.sort(key=lambda r: r["score"], reverse=True)
         return results[offset : offset + limit]
 
-    def symbols(
-        self,
-        query: str,
-        repository: str | int | None = None,
-        limit: int = 20,
-        offset: int = 0,
-        kind: str | None = None,
-    ) -> list[dict]:
-        if not query or len(query) > 500 or not 1 <= limit <= 100 or not 0 <= offset <= 10000:
-            raise ValueError("Invalid symbol query, limit or offset")
-        sql = "SELECT s.*,f.path,f.content_hash,f.parse_status,r.name repository,r.root,r.id repository_id FROM symbols s JOIN files f ON f.id=s.file_id JOIN repositories r ON r.id=f.repository_id WHERE instr(lower(s.qualified_name),lower(?))>0"
-        args: list = [query]
-        if repository is not None:
-            sql += " AND r.id=?"
-            args.append(self.registry.get(repository)["id"])
-        if kind is not None:
-            sql += " AND s.kind=?"
-            args.append(kind)
-        sql += " ORDER BY (s.name=?) DESC,s.qualified_name LIMIT ? OFFSET ?"
-        args.extend([query, limit, offset])
-        rows = self.db.rows(sql, tuple(args))
+    def _symbol_freshness(self, rows: list[dict]) -> list[dict]:
+        """Attach per-file freshness and source references to symbol rows."""
         file_freshness: dict[tuple[str, str, str], str] = {}
         for row in rows:
             key = (row["root"], row["path"], row["content_hash"])
@@ -330,6 +414,180 @@ class Retrieval:
                 str(Path(row.pop("root")) / row["path"]) + ":" + str(row["start_line"])
             )
         return rows
+
+    def symbols(
+        self,
+        query: str,
+        repository: str | int | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        kind: str | None = None,
+        grouped: bool = False,
+    ) -> list[dict]:
+        if not query or len(query) > 500 or not 1 <= limit <= 100 or not 0 <= offset <= 10000:
+            raise ValueError("Invalid symbol query, limit or offset")
+        if grouped:
+            return self._symbols_grouped(query, repository, limit, offset, kind)
+        sql = "SELECT s.*,f.path,f.content_hash,f.parse_status,r.name repository,r.root,r.id repository_id FROM symbols s JOIN files f ON f.id=s.file_id JOIN repositories r ON r.id=f.repository_id WHERE instr(lower(s.qualified_name),lower(?))>0"
+        args: list = [query]
+        if repository is not None:
+            sql += " AND r.id=?"
+            args.append(self.registry.get(repository)["id"])
+        if kind is not None:
+            sql += " AND s.kind=?"
+            args.append(kind)
+        sql += " ORDER BY (s.name=?) DESC,s.qualified_name LIMIT ? OFFSET ?"
+        args.extend([query, limit, offset])
+        return self._symbol_freshness(self.db.rows(sql, tuple(args)))
+
+    def _symbols_grouped(
+        self,
+        query: str,
+        repository: str | int | None,
+        limit: int,
+        offset: int,
+        kind: str | None,
+    ) -> list[dict]:
+        """D1-A grouping: one entry per (repository_id, qualified_name).
+
+        Two-step query: page over distinct groups preserving the flat
+        ordering (exact-name first, then qualified name; repository id
+        breaks cross-repository ties deterministically), then fetch
+        location rows restricted to the page's (repository_id,
+        qualified_name) pairs (e12 R2: rows outside the page are
+        never fetched or freshness-checked). Locations are never
+        merged — overloads and decl/def pairs stay distinct locations
+        with their own kind/signature/freshness — and the entry
+        promotes the first location's fields and adds ``locations``
+        plus the sorted distinct ``kinds`` (whole group, even when
+        locations are truncated). A kind filter restricts the
+        location set before grouping, as in the flat query.
+
+        e12 SEC-A bounds: at most _GROUPED_LOCATIONS_PER_GROUP
+        locations per group and _GROUPED_LOCATIONS_TOTAL across the
+        page (every group keeps at least one, so group ranking and
+        count are unchanged); freshness reads cover retained
+        locations only. Each entry labels the bound with
+        ``locations_total``, ``locations_returned`` and
+        ``locations_truncated`` — completeness loss is never silent.
+        """
+        where = "instr(lower(s.qualified_name),lower(?))>0"
+        args: list = [query]
+        if repository is not None:
+            where += " AND r.id=?"
+            args.append(self.registry.get(repository)["id"])
+        if kind is not None:
+            where += " AND s.kind=?"
+            args.append(kind)
+        joins = (
+            "FROM symbols s JOIN files f ON f.id=s.file_id "
+            "JOIN repositories r ON r.id=f.repository_id"
+        )
+        groups = self.db.rows(
+            f"SELECT r.id repository_id,s.qualified_name,MAX(s.name=?) exact_name,"
+            f"COUNT(*) locations_total "
+            f"{joins} WHERE {where} GROUP BY r.id,s.qualified_name "
+            "ORDER BY exact_name DESC,s.qualified_name,r.id LIMIT ? OFFSET ?",
+            tuple([query, *args, limit, offset]),
+        )
+        if not groups:
+            return []
+        # Restrict the location fetch to the page's pairs exactly
+        # (row-value IN), capped per group by a window rank in the
+        # same order locations were returned before the cap.
+        pairs = ",".join("(?,?)" for _ in groups)
+        pair_args = [
+            value for group in groups for value in (group["repository_id"], group["qualified_name"])
+        ]
+        # Pair membership implies the query/repository predicates the
+        # groups were selected with; only the kind filter still applies.
+        pair_where = f"(r.id,s.qualified_name) IN ({pairs})"
+        pair_filter_args: list = []
+        if kind is not None:
+            pair_where += " AND s.kind=?"
+            pair_filter_args.append(kind)
+        rows = self.db.rows(
+            "SELECT * FROM ("
+            "SELECT s.*,f.path,f.content_hash,f.parse_status,r.name repository,"
+            f"r.root,r.id repository_id,ROW_NUMBER() OVER ("
+            "PARTITION BY r.id,s.qualified_name ORDER BY (s.name=?) DESC,s.id"
+            f") location_rank {joins} WHERE {pair_where}"
+            ") WHERE location_rank<=? "
+            "ORDER BY (name=?) DESC,qualified_name,repository_id,id",
+            tuple([query, *pair_args, *pair_filter_args, _GROUPED_LOCATIONS_PER_GROUP, query]),
+        )
+        by_group: dict[tuple[int, str], list[dict]] = {}
+        for row in rows:
+            row.pop("location_rank", None)
+            by_group.setdefault((row["repository_id"], row["qualified_name"]), []).append(row)
+        # Total cap across the page: first location of every group is
+        # always retained (group count/ranking preserved), remaining
+        # budget fills groups in page order. Freshness runs only on
+        # retained rows.
+        retained: dict[tuple[int, str], list[dict]] = {}
+        budget = _GROUPED_LOCATIONS_TOTAL
+        for group in groups:
+            key = (group["repository_id"], group["qualified_name"])
+            locations = by_group.get(key, [])
+            if locations and budget > 0:
+                retained[key] = locations[:1]
+                budget -= 1
+        for group in groups:
+            if budget <= 0:
+                break
+            key = (group["repository_id"], group["qualified_name"])
+            locations = by_group.get(key, [])
+            extra = locations[1 : 1 + budget]
+            if extra:
+                retained.setdefault(key, []).extend(extra)
+                budget -= len(extra)
+        flat_retained = [
+            row
+            for group in groups
+            for row in retained.get((group["repository_id"], group["qualified_name"]), [])
+        ]
+        self._symbol_freshness(flat_retained)
+        # Kinds describe the whole group, including truncated
+        # locations; distinct (pair, kind) rows are variety-bounded.
+        kind_rows = self.db.rows(
+            f"SELECT DISTINCT r.id repository_id,s.qualified_name,s.kind "
+            f"{joins} WHERE {pair_where}",
+            tuple([*pair_args, *pair_filter_args]),
+        )
+        kinds_by_group: dict[tuple[int, str], set[str]] = {}
+        for row in kind_rows:
+            kinds_by_group.setdefault((row["repository_id"], row["qualified_name"]), set()).add(
+                row["kind"]
+            )
+        entries = []
+        for group in groups:
+            key = (group["repository_id"], group["qualified_name"])
+            locations = retained.get(key)
+            if not locations:
+                continue
+            entry = dict(locations[0])
+            entry["locations"] = [
+                {
+                    "id": row["id"],
+                    "path": row["path"],
+                    "start_line": row["start_line"],
+                    "end_line": row["end_line"],
+                    "kind": row["kind"],
+                    "name": row["name"],
+                    "signature": row["signature"],
+                    "confidence": row["confidence"],
+                    "parse_status": row["parse_status"],
+                    "freshness": row["freshness"],
+                    "source_reference": row["source_reference"],
+                }
+                for row in locations
+            ]
+            entry["kinds"] = sorted(kinds_by_group.get(key, set()))
+            entry["locations_total"] = group["locations_total"]
+            entry["locations_returned"] = len(locations)
+            entry["locations_truncated"] = len(locations) < group["locations_total"]
+            entries.append(entry)
+        return entries
 
     def file_context(
         self, repository: str | int, path: str, start_line: int = 1, end_line: int = 120
