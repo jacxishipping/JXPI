@@ -136,7 +136,7 @@ def test_schema_upgrade_preserves_registry_and_rejects_future_versions(db, proje
         conn.execute("PRAGMA user_version=1")
     upgraded = Database(db.settings)
     assert "seen_job" in {row["name"] for row in upgraded.rows("PRAGMA table_info(files)")}
-    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == 2
+    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == 3  # v1 chains to v3 (run-009)
     assert Registry(upgraded).get(project["id"])["root"] == project["root"]
     assert upgraded.integrity()["ok"]
     with upgraded.connect() as conn:

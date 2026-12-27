@@ -15,11 +15,13 @@ CREATE INDEX IF NOT EXISTS files_repository_language ON files(repository_id,lang
 CREATE TABLE IF NOT EXISTS file_versions(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,content_hash TEXT NOT NULL,revision TEXT,indexed_at TEXT NOT NULL,UNIQUE(file_id,content_hash));
 CREATE TABLE IF NOT EXISTS languages(id INTEGER PRIMARY KEY,repository_id INTEGER NOT NULL REFERENCES repositories ON DELETE CASCADE,name TEXT NOT NULL,UNIQUE(repository_id,name));
 CREATE TABLE IF NOT EXISTS frameworks(id INTEGER PRIMARY KEY,repository_id INTEGER NOT NULL REFERENCES repositories ON DELETE CASCADE,name TEXT NOT NULL,evidence TEXT NOT NULL,UNIQUE(repository_id,name));
+-- Keep in sync with _SYMBOLS_V3_DDL in db.py (run-009 A1); fresh-vs-migrated shape equivalence is tested.
 CREATE TABLE IF NOT EXISTS symbols(
  id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
  name TEXT NOT NULL,qualified_name TEXT NOT NULL,kind TEXT NOT NULL,signature TEXT NOT NULL DEFAULT '',
  documentation TEXT NOT NULL DEFAULT '',start_line INTEGER NOT NULL,end_line INTEGER NOT NULL,
- confidence REAL NOT NULL,UNIQUE(file_id,qualified_name,start_line));
+ start_column INTEGER NOT NULL DEFAULT 0,
+ confidence REAL NOT NULL,UNIQUE(file_id,qualified_name,start_line,start_column));
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name);
 CREATE TABLE IF NOT EXISTS symbol_locations(id INTEGER PRIMARY KEY,symbol_id INTEGER NOT NULL REFERENCES symbols ON DELETE CASCADE,line INTEGER NOT NULL,end_line INTEGER NOT NULL,column_number INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS imports(id INTEGER PRIMARY KEY,file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,module TEXT NOT NULL,name TEXT NOT NULL DEFAULT '',alias TEXT NOT NULL DEFAULT '',line INTEGER NOT NULL);

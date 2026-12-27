@@ -182,7 +182,9 @@ class Retrieval:
         # Never surface stale indexed text. Stale opt-in returns current lines with a warning.
         lines = current.splitlines()
         start, end = row["start_line"], min(row["end_line"], len(lines))
-        symbol_sql = "SELECT qualified_name FROM symbols WHERE file_id=? AND start_line<=? AND end_line>=? ORDER BY end_line-start_line LIMIT 1"
+        # start_column tie-break (run-009): same-line overloads
+        # resolve deterministically to the first declaration.
+        symbol_sql = "SELECT qualified_name FROM symbols WHERE file_id=? AND start_line<=? AND end_line>=? ORDER BY end_line-start_line,start_column LIMIT 1"
         if conn is not None:
             sym_row = conn.execute(symbol_sql, (row["file_id"], start, start)).fetchone()
             symbol_name = sym_row["qualified_name"] if sym_row else None
@@ -572,6 +574,9 @@ class Retrieval:
                     "path": row["path"],
                     "start_line": row["start_line"],
                     "end_line": row["end_line"],
+                    # Schema v3 (run-009): distinguishes same-line
+                    # overload locations within a D1-A group.
+                    "start_column": row.get("start_column", 0),
                     "kind": row["kind"],
                     "name": row["name"],
                     "signature": row["signature"],

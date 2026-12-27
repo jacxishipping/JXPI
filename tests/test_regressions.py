@@ -310,12 +310,12 @@ def test_cpp_treesitter_nested_qualified_and_declarator_forms():
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi5():
+def test_parser_revision_is_jxpi6():
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("c")
-    assert revision.startswith("jxpi-5;"), revision
-    assert "jxpi-4" not in revision
+    assert revision.startswith("jxpi-6;"), revision  # schema v3 (run-009)
+    assert "jxpi-5" not in revision
 
 
 def test_rescan_reparses_when_parser_revision_changes(db, project):
@@ -329,7 +329,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
     )
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT id,parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-5"), file_row
+    assert file_row["parser_version"].startswith("jxpi-6"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -344,7 +344,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
         conn.execute("DELETE FROM symbols WHERE file_id=?", (file_row["id"],))
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-5"), file_row
+    assert file_row["parser_version"].startswith("jxpi-6"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -1489,18 +1489,18 @@ def test_cpp_deep_class_nesting_bounded_storage():
     assert symbols[0][1] == "S0"
 
 
-def test_cpp_same_line_overloads_collapse_to_unique_symbols():
+def test_cpp_same_line_overloads_both_stored():
+    # Schema v3 (run-009): same-line overloads carry distinct
+    # start_columns and both store (was collapse to one).
     symbols = _tree_sitter_symbol_list("struct S { void m(); void m(int); };\n", "cpp")
-    keys = [(qualified, line) for _n, qualified, _k, line in symbols]
-    assert len(keys) == len(set(keys))
-    assert [s for s in symbols if s[1] == "S.m"]
+    assert [s for s in symbols if s[1] == "S.m"] == [("m", "S.m", "method", 1)] * 2
 
 
-def test_c_same_line_prototypes_collapse_to_unique_symbols():
+def test_c_same_line_prototypes_both_stored():
+    # Schema v3 (run-009): multi-declarator prototypes distinguish by
+    # declarator column and both store.
     symbols = _tree_sitter_symbol_list("int f(int), f(double);\n", "c")
-    keys = [(qualified, line) for _n, qualified, _k, line in symbols]
-    assert len(keys) == len(set(keys))
-    assert [s for s in symbols if s[1] == "f"]
+    assert [s for s in symbols if s[1] == "f"] == [("f", "f", "function", 1)] * 2
 
 
 def test_js_same_line_field_and_pair_collapse_to_unique_symbols():
@@ -1512,11 +1512,11 @@ def test_js_same_line_field_and_pair_collapse_to_unique_symbols():
     assert [s for s in symbols if s[1] == "C.f"]
 
 
-def test_ruby_same_line_reopened_module_collapses_to_unique_symbols():
+def test_ruby_same_line_reopened_module_both_stored():
+    # Schema v3 (run-009): reopened modules on one line distinguish by
+    # column, consistent with distinct-line reopenings storing both.
     symbols = _tree_sitter_symbol_list("module M; end; module M; end\n", "ruby")
-    keys = [(qualified, line) for _n, qualified, _k, line in symbols]
-    assert len(keys) == len(set(keys))
-    assert [s for s in symbols if s[1] == "M"] == [("M", "M", "module", 1)]
+    assert [s for s in symbols if s[1] == "M"] == [("M", "M", "module", 1)] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -1573,13 +1573,15 @@ def _tree_sitter_symbols_error_tree(text, language):
 # --- G1: Python same-line constants + AnnAssign + tuple targets (B1-B3) -----
 
 
-def test_python_same_line_constants_collapse():
+def test_python_same_line_constants_both_stored():
+    # Schema v3 (run-009): same-line redefinitions distinguish by
+    # target column and both store (was collapse to one).
     semi = _python_symbol_list("FOO = 1; FOO = 2\n")
-    assert [s for s in semi if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)]
+    assert [s for s in semi if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)] * 2
     chain = _python_symbol_list("FOO = FOO = 1\n")
-    assert [s for s in chain if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)]
+    assert [s for s in chain if s[1] == "FOO"] == [("FOO", "FOO", "constant", 1)] * 2
     class_body = _python_symbol_list("class C:\n    LIMIT = 5; LIMIT = 6\n")
-    assert [s for s in class_body if s[1] == "C.LIMIT"] == [("LIMIT", "C.LIMIT", "constant", 2)]
+    assert [s for s in class_body if s[1] == "C.LIMIT"] == [("LIMIT", "C.LIMIT", "constant", 2)] * 2
     distinct = _python_symbol_list("A = 1; B = 2\n")
     assert ("A", "A", "constant", 1) in distinct
     assert ("B", "B", "constant", 1) in distinct
@@ -1624,15 +1626,16 @@ def test_python_tuple_list_constants():
     symbol_set = {(s[0], s[1], s[2]) for s in symbols}
     for name in ("BAR", "BAZ", "Q1", "Q2", "A", "B", "C", "D", "REST", "UPPER"):
         assert (name, name, "constant") in symbol_set, name
-    # Duplicates inside one unpacking collapse first-wins (B1/B3).
-    assert [s for s in symbols if s[1] == "FOO"] == [("FOO", "FOO", "constant", 5)]
+    # Schema v3 (run-009): duplicates inside one unpacking carry
+    # distinct start_columns and both store (was first-wins collapse).
+    assert [s for s in symbols if s[1] == "FOO"] == [("FOO", "FOO", "constant", 5)] * 2
     assert all(s[0] != "lower" for s in symbols)
 
 
 def test_parse_exit_collapse_invariant():
-    # parse() exit guarantees unique (qualified_name, start_line) on every
-    # path (B1). The Python leg fails on base; the Tree-sitter leg is a
-    # guard (the internal collapse already held it).
+    # parse() exit guarantees unique (qualified_name, start_line,
+    # start_column) on every path (B1; column added schema v3 run-009,
+    # so same-line duplicates are distinct keys, not collapsed).
     constructions = [
         (Path("a.py"), "FOO = 1; FOO = 2\n", "python"),
         (Path("b.py"), "FOO = FOO = 1\n", "python"),
@@ -1641,7 +1644,7 @@ def test_parse_exit_collapse_invariant():
     ]
     for path, text, language in constructions:
         result = parse(path, text, language)
-        keys = [(s["qualified_name"], s["start_line"]) for s in result.symbols]
+        keys = [(s["qualified_name"], s["start_line"], s["start_column"]) for s in result.symbols]
         assert len(keys) == len(set(keys)), (path, keys)
     import pytest
 
@@ -1649,7 +1652,7 @@ def test_parse_exit_collapse_invariant():
         pytest.skip("tree-sitter language pack not installed")
     ts_result = parse(Path("e.cpp"), "struct S { void m(); void m(int); };\n", "cpp")
     assert ts_result.parser == "tree-sitter"
-    keys = [(s["qualified_name"], s["start_line"]) for s in ts_result.symbols]
+    keys = [(s["qualified_name"], s["start_line"], s["start_column"]) for s in ts_result.symbols]
     assert len(keys) == len(set(keys))
 
 
@@ -1663,13 +1666,14 @@ def test_indexer_scan_python_same_line_constants_does_not_crash(db, project):
     result = Indexer(db).scan(project["id"], embeddings=False)
     assert result["errors"] == 0, result
     rows = db.rows(
-        "SELECT s.qualified_name,s.start_line FROM symbols s JOIN files f ON f.id=s.file_id "
-        "WHERE f.path='crash.py'"
+        "SELECT s.qualified_name,s.start_line,s.start_column FROM symbols s "
+        "JOIN files f ON f.id=s.file_id WHERE f.path='crash.py'"
     )
-    keys = [(r["qualified_name"], r["start_line"]) for r in rows]
+    keys = [(r["qualified_name"], r["start_line"], r["start_column"]) for r in rows]
     assert len(keys) == len(set(keys))
-    assert [r["qualified_name"] for r in rows].count("FOO") == 2  # lines 1 and 2
-    assert [r["qualified_name"] for r in rows].count("C.LIMIT") == 1
+    # Schema v3 (run-009): both same-line assignments store per line.
+    assert [r["qualified_name"] for r in rows].count("FOO") == 4  # 2 per line, lines 1-2
+    assert [r["qualified_name"] for r in rows].count("C.LIMIT") == 2
     assert db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='good.py' AND s.name='helper'"
@@ -2359,9 +2363,12 @@ def test_indexer_scan_same_line_overloads_does_not_crash(db, project):
     result = Indexer(db).scan(project["id"], embeddings=False)
     assert result["errors"] == 0
     rows = db.rows(
-        "SELECT s.qualified_name,s.start_line FROM symbols s JOIN files f ON f.id=s.file_id "
-        "WHERE f.path='overloads.cpp'"
+        "SELECT s.qualified_name,s.start_line,s.start_column FROM symbols s "
+        "JOIN files f ON f.id=s.file_id WHERE f.path='overloads.cpp'"
     )
-    keys = [(r["qualified_name"], r["start_line"]) for r in rows]
+    keys = [(r["qualified_name"], r["start_line"], r["start_column"]) for r in rows]
     assert len(keys) == len(set(keys))
-    assert any(r["qualified_name"] == "S.m" for r in rows)
+    # Schema v3 (run-009): both same-line overloads store, incl. the
+    # multi-declarator free-function pair.
+    assert [r["qualified_name"] for r in rows].count("S.m") == 2
+    assert [r["qualified_name"] for r in rows].count("f") == 2

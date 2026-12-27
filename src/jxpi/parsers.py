@@ -40,13 +40,23 @@ def symbol(
     signature: str = "",
     documentation: str = "",
     confidence: float = 1.0,
+    *,
+    start_column: int,
 ) -> dict:
+    # start_column (schema v3, run-009): parser-native column offset of
+    # the declaration (Tree-sitter/Python byte offset, heuristic char
+    # offset). One file has exactly one parser, so the uniqueness key
+    # only needs within-file distinctness; 0 is the legacy backfill.
+    # Required keyword (A2, return loop 1): a future emission site
+    # cannot silently default to column 0 and reintroduce same-line
+    # collapse; every site must state its column source.
     return dict(
         name=name,
         qualified_name=qualified,
         kind=kind,
         start_line=line,
         end_line=end,
+        start_column=start_column,
         signature=signature[:2000],
         documentation=documentation[:4000],
         confidence=confidence,
@@ -90,7 +100,7 @@ def parser_revision(language: str) -> str:
         pack = importlib.metadata.version("tree-sitter-language-pack")
     except importlib.metadata.PackageNotFoundError:
         pack = "absent"
-    return f"jxpi-5;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
+    return f"jxpi-6;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
 
 
 def _name(node: ast.AST) -> str:
@@ -100,14 +110,16 @@ def _name(node: ast.AST) -> str:
         return "<unknown>"
 
 
-def _constant_names(target: ast.AST) -> list[str]:
-    names: list[str] = []
+def _constant_names(target: ast.AST) -> list[tuple[str, int]]:
+    # (name, col_offset) per Name node, so same-line tuple/chained
+    # targets emit distinct start_columns under schema v3.
+    names: list[tuple[str, int]] = []
     stack: list[ast.AST] = [target]
     while stack:
         cur = stack.pop()
         if isinstance(cur, ast.Name):
             if cur.id.isupper():
-                names.append(cur.id)
+                names.append((cur.id, cur.col_offset))
         elif isinstance(cur, (ast.Tuple, ast.List)):
             stack.extend(reversed(cur.elts))
         elif isinstance(cur, ast.Starred):
@@ -146,6 +158,7 @@ class PythonVisitor(ast.NodeVisitor):
                 node.end_lineno or node.lineno,
                 signature,
                 ast.get_docstring(node) or "",
+                start_column=node.col_offset,
             )
         )
         for decorator in node.decorator_list:
@@ -343,9 +356,10 @@ class PythonVisitor(ast.NodeVisitor):
                         "constant",
                         node.lineno,
                         node.end_lineno or node.lineno,
+                        start_column=target.col_offset,
                     )
                 )
-            for name in _constant_names(target):
+            for name, column in _constant_names(target):
                 self.result.symbols.append(
                     symbol(
                         name,
@@ -353,6 +367,7 @@ class PythonVisitor(ast.NodeVisitor):
                         "constant",
                         node.lineno,
                         node.end_lineno or node.lineno,
+                        start_column=column,
                     )
                 )
             if (
@@ -379,6 +394,7 @@ class PythonVisitor(ast.NodeVisitor):
                     "constant",
                     node.lineno,
                     node.end_lineno or node.lineno,
+                    start_column=target.col_offset,
                 )
             )
         self.generic_visit(node)
@@ -955,16 +971,18 @@ def _apply_specifier_dedup(pending: list) -> list:
 
 
 def _collapse_duplicate_symbols(symbols: list) -> list:
-    """Collapse duplicate (qualified_name, start_line) symbols, first wins.
+    """Collapse duplicate (qualified_name, start_line, start_column), first wins.
 
     The symbols table enforces UNIQUE(file_id, qualified_name,
-    start_line); same-line overloads, field+pair bindings, or reopened
-    modules would otherwise crash Indexer.scan with IntegrityError.
+    start_line, start_column) since schema v3; same-node duplicate
+    emissions (field+pair bindings, reopened modules) would otherwise
+    crash Indexer.scan with IntegrityError. Same-line overloads carry
+    distinct columns and are all kept.
     """
     seen = set()
     kept = []
     for sym in symbols:
-        key = (sym["qualified_name"], sym["start_line"])
+        key = (sym["qualified_name"], sym["start_line"], sym.get("start_column", 0))
         if key in seen:
             continue
         seen.add(key)
@@ -1865,10 +1883,17 @@ def tree_sitter_parse(
                                 proto.name,
                                 qualified,
                                 proto_kind,
-                                node.start_point.row + 1,
+                                # Declarator start, not declaration
+                                # start (run-009): one declaration node
+                                # can carry several declarators
+                                # (``void h(int), h(double);``), which
+                                # share the node start but not the
+                                # declarator start.
+                                declarator.start_point.row + 1,
                                 node.end_point.row + 1,
                                 _signature_text(node, data),
                                 confidence=result.confidence,
+                                start_column=declarator.start_point.column,
                             ),
                             key,
                             True,
@@ -1925,6 +1950,7 @@ def tree_sitter_parse(
                                     node.end_point.row + 1,
                                     _signature_text(node, data),
                                     confidence=result.confidence,
+                                    start_column=node.start_point.column,
                                 ),
                                 None,
                                 False,
@@ -2057,6 +2083,7 @@ def tree_sitter_parse(
                             node.end_point.row + 1,
                             _signature_text(node, data),
                             confidence=result.confidence,
+                            start_column=node.start_point.column,
                         ),
                         key,
                         False,
@@ -2225,8 +2252,22 @@ def heuristic(text: str, language: str, result: Parsed) -> None:
                 "trait": "interface",
             }.get(match[1], match[1])
             line = text.count("\n", 0, match.start()) + 1
+            # Keyword char offset within the line (tabs/unicode count
+            # as single chars; uniqueness only needs within-file
+            # distinctness). The ^ anchor means a second same-line
+            # declaration is not matched at all (pre-existing limit).
+            column = match.start(1) - (text.rfind("\n", 0, match.start(1)) + 1)
             result.symbols.append(
-                symbol(match[2], match[2], kind, line, line, match[0].strip(), confidence=0.45)
+                symbol(
+                    match[2],
+                    match[2],
+                    kind,
+                    line,
+                    line,
+                    match[0].strip(),
+                    confidence=0.45,
+                    start_column=column,
+                )
             )
     for number, line in enumerate(text.splitlines(), 1):
         import_match = re.search(
