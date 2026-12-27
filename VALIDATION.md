@@ -11,7 +11,8 @@ during that Linux work, a separate scratch Tree-sitter runtime check the
 same day, and follow-up extraction fixes executed on Linux on 2026-12-19
 (run-005) and 2026-12-21 (run-006, base `dcfd98b`; run-007, base `279f44a`;
 run-008, base `656b3d1`, executed 2026-12-21 to 2026-12-23 including the
-run-010 incremental-resolution extension)
+run-010 incremental-resolution extension; run-009, base `29d7701`,
+executed 2026-12-24, schema v3)
 (see "Linux validation").
 
 ## Environment (Windows, original session)
@@ -817,6 +818,164 @@ not executed.
   +36,864 B for the two kind indexes. Shared-VM
   wall-clock contention caveat kept, as in run-007.
 
+### Schema v3 same-line overloads (2026-12-24, run-009)
+
+Same-line overloads and same-line redefinitions are no
+longer silently collapsed to the first symbol. Base is
+merged `main` at `29d7701` (PR #4). The symbols
+uniqueness key moves from
+`UNIQUE(file_id, qualified_name, start_line)` to
+`UNIQUE(file_id, qualified_name, start_line,
+start_column)` (Option A, approved by MINJESCU
+2026-12-21 under the destructive-migration gate);
+`SCHEMA_VERSION` is 3 and the parser revision is bumped
+to `jxpi-6`, so the first scan after migration reparses
+every file once and recovers overloads the v2 key had
+dropped. Neural embeddings and Windows/macOS
+verification remain gated and unexecuted.
+
+- **Column emission.** All 8 symbol emission sites state
+  a column explicitly (`symbol()` requires the
+  `start_column` keyword, so a future site cannot
+  silently default to 0): Python definitions,
+  `__all__`, constants (per-`Name` `col_offset`, so
+  tuple/chained same-line targets stay distinct), and
+  annotated assignments; C++ prototypes take the
+  *declarator* start (line and column — one declaration
+  node can carry several declarators,
+  `void h(int), h(double);`, which share the node start
+  but not the declarator start), friend forwards and
+  generic Tree-sitter declarations take the node start,
+  and the heuristic parser takes the keyword character
+  offset within the line. Column semantics are
+  parser-native (Tree-sitter/Python byte offsets,
+  heuristic character offset); one file has exactly one
+  parser, so the key only needs within-file
+  distinctness. The parser-side collapse guard keeps
+  first-wins on `(qualified_name, start_line,
+  start_column)`, so same-node duplicate emissions
+  (field+pair bindings, reopened modules) still cannot
+  crash a scan. `symbol_locations.column_number` is now
+  populated from the same value (it was always 0);
+  grouped symbol locations carry `start_column`, and
+  the span lookup tie-breaks by it, so same-line
+  overloads are distinguishable and resolve
+  deterministically to the first declaration.
+- **Migration (v2 → v3, also v1 → v3 chained).** Fresh
+  databases are born at v3 with no rebuild and no
+  backup. An existing v1/v2 database is rebuilt on
+  first open: shape validation first (fail-closed,
+  byte-identical, before any backup — unknown/missing
+  `symbols` columns, unknown indexes or triggers on
+  `symbols`, a non-`INTEGER NOT NULL` `start_column`,
+  or a v3 claimant whose unique key is not exactly the
+  4-part key are all refused untouched for manual
+  repair rather than silently dropped or accepted),
+  then an automatic timestamped pre-migration backup,
+  then one `BEGIN IMMEDIATE` transaction that
+  re-validates the shape and version inside the
+  transaction (closing the backup window: a version
+  bump to a future schema, an extra column, a trigger,
+  or an FK orphan appearing during the backup all roll
+  back to the intact old database with the backup
+  named in the error), copies `symbols` with ids
+  preserved verbatim (FK children in
+  `symbol_locations`, `interfaces`, and `tests` keep
+  pointing at the same ids; legacy rows backfill
+  `start_column=0`), asserts the row count, and runs
+  `integrity_check` plus `foreign_key_check` *before*
+  commit, so a failed gate leaves the intact v2
+  database, never a committed-but-dirty v3. A crash or
+  kill mid-rebuild likewise leaves intact v2 plus the
+  backup (exercised with SIGKILL on a 1,000,000-symbol
+  corpus). Concurrent openers are safe: one migrates,
+  the others proceed on the migrated database;
+  duplicate backups from concurrent openers are
+  harmless 0600 snapshots, and a backup may predate
+  intervening v2 writes that the rebuild then reads
+  in-transaction. A locked database fails closed
+  naming the backup; the caller retries.
+- **Rollback and restore.** There is no in-place
+  downgrade, and v2 code refuses a v3 database
+  (`Database is newer than this JXPI version`).
+  Rollback is restoring the automatic pre-migration
+  backup: v3 code accepts it and re-migrates; v2 code
+  restores it as the downgrade path. `restore()` now
+  accepts versions {1, 2, 3} and validates the backup
+  (core tables, `symbols` shape, foreign keys) *before*
+  overwriting the current database, so a foreign or
+  FK-orphan backup is refused with the current
+  database untouched. Existing v2 backups are untouched
+  by migration and remain restorable. Post-migration
+  scans only add rows the v2 key would have dropped,
+  so a rollback loses nothing beyond re-indexing.
+  Overloads already lost under v2 are not resurrected
+  by the migration itself; they recover on the first
+  `jxpi-6` scan.
+- **Suite counts.** Base `29d7701`: 476 passed with
+  parsers; 214 passed + 262 skipped without. Final:
+  **530 passed** with parsers and **255 passed + 275
+  skipped** without (54 new schema-v3 tests; 13 of them
+  skip without the Tree-sitter pack, accounting for
+  the +13 skips; existing pins updated for
+  `SCHEMA_VERSION` 3, revision `jxpi-6`, and same-line
+  counts now storing both rows). Fail-before: the
+  tests-first set failed **22** on `29d7701` with 4
+  named guards passing by design (future-version
+  refusal, foreign claimants at v1/v2, and one
+  collapse guard); the two return loops' defect subsets
+  failed 14/4 and 7/3 on the pre-fix trees. Ruff check
+  and format clean.
+- **Independent verdicts.** QA **FAIL, then PASS**
+  after return loop 1 (post-commit FK/integrity gate
+  failed open on reopen; gates moved pre-commit).
+  Security **FAIL, then PASS** after the same loop
+  (that gate, silent drop of unknown `symbols`
+  columns/indexes/triggers, and incomplete v3-claimant
+  shape validation — all fixed fail-closed; SIGKILL
+  mid-rebuild, refusal byte-identity, locked/concurrent
+  and WAL behaviour, and restore isolation all proven
+  in the first audit). Code review
+  **CHANGES-REQUIRED twice, then APPROVE** (loop 1: the
+  same gate plus test gaps; loop 2: the backup-window
+  race and a v2/v3 shape asymmetry, both fixed with
+  deterministic race tests). Residual lows are listed
+  under Known limitations.
+- **First-scan and migration cost (t13, populated
+  corpus).** Measured on the run-008 synthetic corpora
+  (seed 20261221), parsers venv, this VM class.
+  Migration rebuild on a populated 10,005-file /
+  84,813-symbol / 198 MB v2 database: **2.5–3.4 s CPU**
+  (31.8 s and 86.6 s wall in two samples — disk-state
+  dominated, backup copy plus rebuild copy), counts and
+  ids preserved, integrity ok; database grows ~5.5%
+  (wider unique index, no VACUUM). At 2,005 files the
+  migration is 0.73 s wall. The first `jxpi-6` scan
+  reparses every file and is the expensive step: a
+  complete 2,005-file cycle took **51.6 s** (25.7
+  ms/file, 3.7× that corpus's 14.1 s initial scan;
+  symbols 17,048 → 17,049 as the same-line overload
+  fixture recovered), and two partial 10,005-file
+  attempts both ran at **~113 ms/file**, extrapolating
+  to ~19 minutes at 10k and, at the same rate, ~94
+  minutes at 50k — a labelled extrapolation, not a
+  measurement, and the 2k→10k growth suggests the true
+  50k rate is worse. The cause is pre-existing
+  reparse-all behaviour, not schema v3: a changed file
+  is delete-then-reinsert across 14 tables, several
+  without a `file_id`-leading index, so each delete
+  scans a corpus-sized table (superlinear); every
+  parser-revision bump pays it. It is a one-time
+  upgrade cost; no run-008 V1 budget covers it (V1
+  context: 50k initial 421.8 s, unchanged rescan
+  142.7 s). Steady state after migration is unchanged
+  within noise at 2k (unchanged scan 6.70/6.84 s
+  before vs 6.80/6.77 s after; keyword p50 ~27.6 →
+  ~29.6 ms; grouped-symbols p50 ~28.9 → ~29.0 ms).
+  Adding `file_id` indexes to the delete-path tables
+  is the noted future optimisation, needing its own
+  tests and audits.
+
 ### Measured performance on Linux
 
 Same synthetic 250-file workload, different hardware (1.5 CPU / 6 GB VM), so
@@ -843,6 +1002,16 @@ VM are disk-state dominated (changed-file store CPU ~2.4 s vs wall
 54–67 s at 50k); ratios, exponents, and CPU splits are the portable
 findings. Synthetic workloads, shared VM — not a monorepo guarantee.
 
+After run-009 (2026-12-24, schema v3): migration rebuild on a
+populated 10,005-file / 198 MB v2 database **2.5–3.4 s CPU**
+(wall 31.8/86.6 s, disk-dominated); first `jxpi-6` full-reparse
+scan **51.6 s at 2,005 files** (25.7 ms/file) and **~113 ms/file**
+in two partial 10,005-file attempts (extrapolated ~19 min at 10k,
+~94 min at 50k at the same rate — labelled extrapolation, not
+measured; pre-existing delete-then-reinsert cost, superlinear).
+Steady-state unchanged scan and search at 2k are within noise of
+the v2 base (see run-009 section).
+
 ### Still untested
 
 - Pretrained neural embeddings: `sentence_transformers` not installed;
@@ -853,12 +1022,15 @@ findings. Synthetic workloads, shared VM — not a monorepo guarantee.
 - Real large-monorepo performance: run-008 verified a synthetic
   50k-file corpus on this VM class (see above); a real monorepo with
   import-heavy graph structure, larger files, and rarer search terms
-  remains unmeasured, as does schema v3 behaviour (gated, not executed).
+  remains unmeasured. Schema v3 migration and first-scan reparse
+  were measured on the synthetic 10k-file corpus (run-009, see
+  above); the 50k first-scan figure is a labelled extrapolation,
+  not a measurement.
 
 ### Known limitations from the Linux work
 
 - Tree-sitter extraction is syntax-level (`status="partial"`).
-  After run-008 (2026-12-23) the remaining bounded limitations
+  After run-009 (2026-12-24) the remaining bounded limitations
   are:
   - Cross-file classification is bounded by the D1-B scope
     caps: scope paths longer than 1024 chars are not stored,
@@ -905,19 +1077,48 @@ findings. Synthetic workloads, shared VM — not a monorepo guarantee.
     later groups can starve to one location; the caps
     bound response size and freshness reads, not the
     underlying group scan, which has no usable index).
-  - Same-line overloads collapse to the first symbol: the
-    schema `UNIQUE(file_id, qualified_name, start_line)`
-    cannot store two same-line symbols with one qualified
-    name, so the parser keeps the first in document order
-    (definition preference applied first). Overloads on
-    distinct lines are all stored. A proper fix needs a
-    schema v3 migration (a design note exists: add
-    `symbols.start_column`, backfill 0, and re-key UNIQUE
-    to `(file_id, qualified_name, start_line,
-    start_column)`; `symbol_locations.column_number`
-    already exists but is never populated) under the
-    destructive-migration gate. Gated item, status
-    unchanged by run-008.
+  - Same-line overloads are stored since schema v3
+    (run-009, see above); the remaining same-line bounds
+    are narrower. Identical-parameter prototype
+    redeclarations still deduplicate to one symbol
+    (run-008 H9/H10 prototype dedup, intended — it
+    applies on distinct lines too), and the heuristic
+    fallback parser's line-anchored regex never matches
+    a second declaration on the same line, so same-line
+    pairs in heuristic-parsed files still emit only the
+    first (pre-existing). Legacy rows migrated from v2
+    carry `start_column=0` until the first `jxpi-6`
+    scan reparses their file. Column values are
+    parser-native offsets (byte for Tree-sitter/Python,
+    character for the heuristic parser), so columns are
+    comparable within a file, not across parsers.
+  - Schema v3 migration residual lows (run-009 audits,
+    assessed non-blocking): a concurrent writer with
+    database write access who hand-flips `user_version`
+    from 2 to 3 during the backup window, to an invalid
+    v3 claimant shape, can make that one open succeed
+    (the concurrent-migration path); the next plain
+    reopen refuses it byte-identically, the backup
+    retains v2, and no data is lost — a shape check on
+    that path is the noted cheap hardening. A
+    `start_column` column declared `INTEGER NOT NULL`
+    can still hold TEXT/REAL values through SQLite type
+    affinity; declared type is validated, stored values
+    are not. A core-shaped database claiming
+    `user_version` 0 or negative migrates to v3
+    (backup-first, data preserved) instead of refusing.
+    CHECK/FK-action/default/STRICT/WITHOUT-ROWID shape
+    on a hand-altered `symbols` table is normalized to
+    the canonical v3 definition by the rebuild (data
+    preserved; the backup retains the original).
+    Garbage/truncated databases fail closed but raise
+    raw `sqlite3` errors rather than `SafetyError`, a
+    partial backup left by a kill during backup is
+    indistinguishable by name (restore refuses it on
+    integrity), and a concurrent opener during a
+    rebuild longer than the 15 s busy timeout gets a
+    locked-database error naming its backup and must
+    retry.
   - Qualified-name composition is capped at the innermost
     64 ancestor segments plus the leaf and 1024
     characters. Beyond the cap, outermost scope segments
@@ -1011,6 +1212,15 @@ findings. Synthetic workloads, shared VM — not a monorepo guarantee.
     cosine search is linear in indexed chunks (p50
     ~296–348 ms at 61,881 chunks; 500 ms breach projected
     near ~85k chunks); no approximate vector index.
+  - A parser-revision bump (most recently `jxpi-6` with
+    schema v3) reparses every file on the next scan, and
+    changed-file storage is delete-then-reinsert across
+    tables several of which lack a `file_id`-leading
+    index, so the one-time reparse is superlinear in
+    corpus size (measured 25.7 ms/file at 2k files,
+    ~113 ms/file at 10k; see run-009 section). Steady
+    state is unaffected. `file_id` indexes on the
+    delete-path tables are the noted fix, unexecuted.
   - Database storage amplification on crafted long-name
     shapes is pre-existing and unchanged: a 259,620 B
     source shape (four files, ~1000-char qualified names)
@@ -1041,7 +1251,7 @@ findings. Synthetic workloads, shared VM — not a monorepo guarantee.
     is never emitted (absent from the extraction node
     kinds; report-only residual R8).
   - `parser_revision(language)` ignores its argument
-    (every language shares `jxpi-5`, consistent as a cache
+    (every language shares `jxpi-6`, consistent as a cache
     key, with the scope hash folded in for C/C++), and a
     direct `parse()` consumer sees a stale Python revision
     stamp that the indexer overwrites when storing.
@@ -1070,7 +1280,7 @@ findings. Synthetic workloads, shared VM — not a monorepo guarantee.
 | Multiple repositories and cross-project retrieval | Yes | Validation includes JXPI and an explicit sample fixture |
 | Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants, the `parse()`-exit same-line duplicate collapse after run-007, and module-scope `__all__` after run-008 | Dynamic behavior and full type resolution remain incomplete; attribute/lowercase annotated constants stay outside the constant model |
 | Requested language classification | Yes | Rich language coverage requires more tested adapters |
-| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`, including string/literal-computed names after run-008), contained CommonJS assignment exports with shadowed-root suppression, Rust impl/trait methods, `mod` qualification, associated and top-level/mod-level `const`/`type`/`static`, Ruby singleton-owner scopes, C++ friend forwards, array-parameter and template-specialisation dedup, doubled-head declarators, cross-file namespace/class classification (D1-B) with `.h` content sniffing, and Go receiver-qualified methods extract after the 2026-12-19, 2026-12-21, and 2026-12-21–23 fixes (parser revision `jxpi-5`; last full suite **441 passed** with parsers, expected **476** after return-loop tests — final full re-run pending, see run-008 section) | Bounded syntax-level extraction (see "Known limitations"): cross-file classification bounded by scope caps with labelled per-file fallback, `.h` sniff heuristic (`L'::'` can mislabel a C header), cross-file decl/def duplicates remain (grouped with 50/500 location caps in MCP), same-line overloads collapse to first (DB UNIQUE limit; schema v3 gated, status unchanged), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap (accepted bound), CommonJS beyond the contained shapes unmapped, non-literal computed names and index signatures unmapped, `generator_function_declaration` unemitted; not runtime tested on Windows/macOS |
+| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`, including string/literal-computed names after run-008), contained CommonJS assignment exports with shadowed-root suppression, Rust impl/trait methods, `mod` qualification, associated and top-level/mod-level `const`/`type`/`static`, Ruby singleton-owner scopes, C++ friend forwards, array-parameter and template-specialisation dedup, doubled-head declarators, cross-file namespace/class classification (D1-B) with `.h` content sniffing, and Go receiver-qualified methods extract after the 2026-12-19, 2026-12-21, and 2026-12-21–23 fixes (parser revision `jxpi-6` after run-009 schema v3; last full suite **530 passed** with parsers, **255 passed + 275 skipped** without, see run-009 section) | Bounded syntax-level extraction (see "Known limitations"): cross-file classification bounded by scope caps with labelled per-file fallback, `.h` sniff heuristic (`L'::'` can mislabel a C header), cross-file decl/def duplicates remain (grouped with 50/500 location caps in MCP), same-line overloads stored since schema v3 (identical-parameter redeclarations still dedup; heuristic parser still emits only the first same-line declaration), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap (accepted bound), CommonJS beyond the contained shapes unmapped, non-literal computed names and index signatures unmapped, `generator_function_declaration` unemitted; not runtime tested on Windows/macOS |
 | API/database extraction | Tested supported declarations | Comprehensive schemas, middleware, migrations and ORM relations remain partial |
 | Architecture reports with evidence | Yes, all 20 topics | Unknowns remain where evidence is insufficient |
 | Full-text and real semantic/hybrid search | Yes, LSA | Pretrained neural model not installed or tested |

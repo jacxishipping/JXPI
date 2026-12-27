@@ -757,7 +757,13 @@ class Indexer:
             _insert(
                 conn,
                 "symbol_locations",
-                dict(symbol_id=sid, line=item["start_line"], end_line=item["end_line"]),
+                dict(
+                    symbol_id=sid,
+                    line=item["start_line"],
+                    end_line=item["end_line"],
+                    # Schema v3 (run-009): real column, was always 0.
+                    column_number=item.get("start_column", 0),
+                ),
             )
             edge(
                 path,
@@ -1461,7 +1467,7 @@ class Indexer:
         if not candidates:
             info["seconds"] = round(time.monotonic() - started, 3)
             return {}, info, limitations
-        # The revision token embeds the parser revision (jxpi-5 plus
+        # The revision token embeds the parser revision (jxpi-6 plus
         # pack version); a mismatch discards the whole sidecar.
         revision_token = parser_revision("cpp")
         repos, load_limitation = self._load_scope_cache(revision_token)

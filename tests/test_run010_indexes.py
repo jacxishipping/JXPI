@@ -107,7 +107,9 @@ def test_index_ensure_does_not_bump_version_or_touch_migrations(db):
         "SELECT version, applied_at FROM schema_migrations ORDER BY version"
     )
     reopened = Database(db.settings)
-    assert reopened.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION == 2
+    assert (
+        reopened.rows("PRAGMA user_version")[0]["user_version"] == SCHEMA_VERSION == 3
+    )  # schema v3 (run-009)
     assert (
         reopened.rows("SELECT version, applied_at FROM schema_migrations ORDER BY version")
         == migrations_before
@@ -122,7 +124,7 @@ def test_v1_upgrade_gains_both_indexes(db):
         conn.execute("DELETE FROM schema_migrations WHERE version=2")
         conn.execute("PRAGMA user_version=1")
     upgraded = Database(db.settings)
-    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == 2
+    assert upgraded.rows("PRAGMA user_version")[0]["user_version"] == 3  # v1 chains to v3 (run-009)
     assert set(_index_rows(upgraded)) == set(INDEX_COLUMNS)
 
 

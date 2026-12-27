@@ -91,11 +91,12 @@ def _stored_kinds(db, repository_id, path, qualified):
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi5():
+def test_parser_revision_is_jxpi6():
+    # B15 bumped to jxpi-5 in run-008; schema v3 (run-009) bumps to jxpi-6.
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("cpp")
-    assert revision.startswith("jxpi-5;"), revision
+    assert revision.startswith("jxpi-6;"), revision
 
 
 # ---------------------------------------------------------------------------
@@ -1314,7 +1315,8 @@ def test_v1_scale_calibration_500_files_guard(db, sandbox):
         if row["path"] == manifest["fixtures"]["same_line_overload"]
         and row["qualified_name"] == "S.f"
     ]
-    assert len(same_line) == 1, same_line
+    # Schema v3 (run-009): same-line overloads both store now.
+    assert len(same_line) == 2, same_line
     separate = [
         row
         for row in stored
