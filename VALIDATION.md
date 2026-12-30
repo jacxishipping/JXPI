@@ -976,6 +976,55 @@ verification remain gated and unexecuted.
   is the noted future optimisation, needing its own
   tests and audits.
 
+### Python attribute constants (2026-12-28, run-008 D3)
+
+D3 is adopted as recommended in the run-008 scope:
+`self.UPPER` assignments inside `__init__` emit kind
+`field` qualified `C.FOO`, mirroring TS field semantics.
+Base is merged `main` at `7b8b6e6` (PR #5); this change
+is a local uncommitted diff awaiting MINJESCU's gate
+approval. The parser revision is bumped to `jxpi-7`, so
+the first rescan of an existing index reparses every
+file once (the one-time cost profile in the run-009
+section applies). Schema stays v3.
+
+- **Model.** UPPER is the existing constant model's
+  `str.isupper()` test (`FOO1`, `FOO_BAR`, `_FOO`, and
+  `__FOO__` qualify; `FOO_bar` and `self.__all__` do
+  not). The receiver must be the literal name `self` and
+  `__init__`'s first positional parameter must be named
+  `self`: `cls.FOO`, `obj.FOO`, `C.FOO`, `self.inner.FOO`,
+  renamed receivers, and a stray `self` that is not the
+  receiver emit nothing. Only `__init__` directly (an
+  `async def __init__` included, syntax-level model):
+  other methods, `__new__`, module-level `__init__`
+  functions, and nested function bodies inside `__init__`
+  emit nothing for the enclosing class, while control
+  flow inside `__init__` and a nested class's own
+  `__init__` (qualified through the existing scope path,
+  e.g. `C.__init__.Inner.FOO`) do emit. Lowercase
+  annotated variables stay out (R4).
+- **Assignment forms** mirror the Name-constant model:
+  chained/multiple targets, tuple/list/nested/starred
+  unpacking, and annotated assignment with or without a
+  value (bare annotations are declared surface, B2).
+  Augmented assignment (`self.FOO += 1`) and `for`
+  targets never create a field. Duplicates follow
+  schema v3: distinct lines and distinct same-line
+  columns are distinct locations, and a class-body
+  constant `C.FOO` coexists with the `__init__` field
+  `C.FOO` as separate kinds/locations. Qualified names
+  take the existing 64-ancestor / 1024-char cap.
+- **Verification.** Tests-first: 14 new positive tests
+  failed on `7b8b6e6` (attribute constants emitted
+  nothing) and 3 guard tests passed before and after.
+  Full suite: **547 passed** with parsers,
+  **272 passed + 275 skipped** without (run-009 baseline
+  530 / 255+275, plus the 17 new D3 tests). Ruff check
+  and format clean. Multi-agent healthcheck 8/8.
+  Nothing committed, pushed, or PR'd; landing awaits
+  MINJESCU's destructive-git gate approval.
+
 ### Measured performance on Linux
 
 Same synthetic 250-file workload, different hardware (1.5 CPU / 6 GB VM), so
@@ -1087,8 +1136,8 @@ the v2 base (see run-009 section).
     a second declaration on the same line, so same-line
     pairs in heuristic-parsed files still emit only the
     first (pre-existing). Legacy rows migrated from v2
-    carry `start_column=0` until the first `jxpi-6`
-    scan reparses their file. Column values are
+    carry `start_column=0` until the first post-migration
+    (`jxpi-6` or later) scan reparses their file. Column values are
     parser-native offsets (byte for Tree-sitter/Python,
     character for the heuristic parser), so columns are
     comparable within a file, not across parsers.
@@ -1170,10 +1219,11 @@ the v2 base (see run-009 section).
     best-effort on invalid code. Unresolvable receivers
     stay bare methods.
   - The Python constant model stays bounded: module-scope
-    `__all__` now extracts, but attribute constants
-    (`self.FOO`, deferred as run-008 D3), other dunders
-    (`__version__`), and lowercase annotated variables
-    extract no symbol. The per-file scan guard covers
+    `__all__` extracts, and `self.UPPER` assignments inside
+    `__init__` extract as kind `field` (D3, see above), but
+    attribute assignments in other methods, non-`self`
+    receivers, other dunders (`__version__`), and lowercase
+    annotated variables extract no symbol. The per-file scan guard covers
     `IntegrityError` only by design; other storage faults
     abort CLI scans visibly (the watcher survives them via
     its broader `sqlite3.Error` catch), and the guard's
@@ -1212,8 +1262,8 @@ the v2 base (see run-009 section).
     cosine search is linear in indexed chunks (p50
     ~296–348 ms at 61,881 chunks; 500 ms breach projected
     near ~85k chunks); no approximate vector index.
-  - A parser-revision bump (most recently `jxpi-6` with
-    schema v3) reparses every file on the next scan, and
+  - A parser-revision bump (most recently `jxpi-7` with
+    D3) reparses every file on the next scan, and
     changed-file storage is delete-then-reinsert across
     tables several of which lack a `file_id`-leading
     index, so the one-time reparse is superlinear in
@@ -1251,7 +1301,7 @@ the v2 base (see run-009 section).
     is never emitted (absent from the extraction node
     kinds; report-only residual R8).
   - `parser_revision(language)` ignores its argument
-    (every language shares `jxpi-6`, consistent as a cache
+    (every language shares `jxpi-7`, consistent as a cache
     key, with the scope hash folded in for C/C++), and a
     direct `parse()` consumer sees a stale Python revision
     stamp that the indexer overwrites when storing.
@@ -1278,9 +1328,9 @@ the v2 base (see run-009 section).
 | --- | --- | --- |
 | Initialization, registry, external SQLite, FTS5 | Yes | Permanent Windows LocalAppData location blocked (WinError 5); Linux external home exercised |
 | Multiple repositories and cross-project retrieval | Yes | Validation includes JXPI and an explicit sample fixture |
-| Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants, the `parse()`-exit same-line duplicate collapse after run-007, and module-scope `__all__` after run-008 | Dynamic behavior and full type resolution remain incomplete; attribute/lowercase annotated constants stay outside the constant model |
+| Python AST, declarations, static relationships | Yes — including uppercase annotated (`AnnAssign`) and tuple/list constants, the `parse()`-exit same-line duplicate collapse after run-007, and module-scope `__all__` after run-008, and `self.UPPER` fields in `__init__` after D3 | Dynamic behavior and full type resolution remain incomplete; attribute assignments outside `__init__` and lowercase annotated variables stay outside the constant model |
 | Requested language classification | Yes | Rich language coverage requires more tested adapters |
-| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`, including string/literal-computed names after run-008), contained CommonJS assignment exports with shadowed-root suppression, Rust impl/trait methods, `mod` qualification, associated and top-level/mod-level `const`/`type`/`static`, Ruby singleton-owner scopes, C++ friend forwards, array-parameter and template-specialisation dedup, doubled-head declarators, cross-file namespace/class classification (D1-B) with `.h` content sniffing, and Go receiver-qualified methods extract after the 2026-12-19, 2026-12-21, and 2026-12-21–23 fixes (parser revision `jxpi-6` after run-009 schema v3; last full suite **530 passed** with parsers, **255 passed + 275 skipped** without, see run-009 section) | Bounded syntax-level extraction (see "Known limitations"): cross-file classification bounded by scope caps with labelled per-file fallback, `.h` sniff heuristic (`L'::'` can mislabel a C header), cross-file decl/def duplicates remain (grouped with 50/500 location caps in MCP), same-line overloads stored since schema v3 (identical-parameter redeclarations still dedup; heuristic parser still emits only the first same-line declaration), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap (accepted bound), CommonJS beyond the contained shapes unmapped, non-literal computed names and index signatures unmapped, `generator_function_declaration` unemitted; not runtime tested on Windows/macOS |
+| Tree-sitter | Partial — runtime tested on Linux (tree-sitter 0.25.2, language-pack 0.13.0; 10-language probe plus F1–F9 and G1–G6 samples via `tree_sitter_parse()` directly, see "Tree-sitter runtime check" and the run-006/run-007 sections); C/C++ declarator names, prototypes, operators including conversion operators, gated specifiers with forward/definition dedup, namespace-qualified classification, template stripping, Ruby classes/modules/singletons, JS/TS arrow/function/generator bindings, TS parameter properties and class/interface fields (kind `field`, including string/literal-computed names after run-008), contained CommonJS assignment exports with shadowed-root suppression, Rust impl/trait methods, `mod` qualification, associated and top-level/mod-level `const`/`type`/`static`, Ruby singleton-owner scopes, C++ friend forwards, array-parameter and template-specialisation dedup, doubled-head declarators, cross-file namespace/class classification (D1-B) with `.h` content sniffing, and Go receiver-qualified methods extract after the 2026-12-19, 2026-12-21, and 2026-12-21–23 fixes (parser revision `jxpi-7` after D3; last full suite **547 passed** with parsers, **272 passed + 275 skipped** without, see D3 section) | Bounded syntax-level extraction (see "Known limitations"): cross-file classification bounded by scope caps with labelled per-file fallback, `.h` sniff heuristic (`L'::'` can mislabel a C header), cross-file decl/def duplicates remain (grouped with 50/500 location caps in MCP), same-line overloads stored since schema v3 (identical-parameter redeclarations still dedup; heuristic parser still emits only the first same-line declaration), qualified-name composition capped at 64 ancestors / 1024 chars with parent-prefix linkage best-effort beyond the cap (accepted bound), CommonJS beyond the contained shapes unmapped, non-literal computed names and index signatures unmapped, `generator_function_declaration` unemitted; not runtime tested on Windows/macOS |
 | API/database extraction | Tested supported declarations | Comprehensive schemas, middleware, migrations and ORM relations remain partial |
 | Architecture reports with evidence | Yes, all 20 topics | Unknowns remain where evidence is insufficient |
 | Full-text and real semantic/hybrid search | Yes, LSA | Pretrained neural model not installed or tested |

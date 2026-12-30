@@ -310,12 +310,12 @@ def test_cpp_treesitter_nested_qualified_and_declarator_forms():
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi6():
+def test_parser_revision_is_jxpi7():
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("c")
-    assert revision.startswith("jxpi-6;"), revision  # schema v3 (run-009)
-    assert "jxpi-5" not in revision
+    assert revision.startswith("jxpi-7;"), revision  # D3 attribute constants
+    assert "jxpi-6" not in revision
 
 
 def test_rescan_reparses_when_parser_revision_changes(db, project):
@@ -329,7 +329,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
     )
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT id,parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-6"), file_row
+    assert file_row["parser_version"].startswith("jxpi-7"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"
@@ -344,7 +344,7 @@ def test_rescan_reparses_when_parser_revision_changes(db, project):
         conn.execute("DELETE FROM symbols WHERE file_id=?", (file_row["id"],))
     Indexer(db).scan(project["id"], embeddings=False)
     file_row = db.rows("SELECT parser_version FROM files WHERE path='colors.cpp'")[0]
-    assert file_row["parser_version"].startswith("jxpi-6"), file_row
+    assert file_row["parser_version"].startswith("jxpi-7"), file_row
     color_rows = db.rows(
         "SELECT s.name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path='colors.cpp' AND s.name='Color'"

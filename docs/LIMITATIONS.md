@@ -2,7 +2,10 @@
 
 - Python AST extraction has tests for functions, methods, classes, signatures,
   docstrings, constants, imports/aliases, inheritance, calls, route decorators,
-  environment names and simple ORM declarations. This is not a Python type checker.
+  environment names and simple ORM declarations. Uppercase attribute
+  assignments (`self.FOO`) inside `__init__` extract as fields; attribute
+  assignments elsewhere and lowercase annotated variables do not. This is not
+  a Python type checker.
 - Tree-sitter adapters are optional. Without installed grammars, other code
   languages use explicit partial heuristics. C/C++ signatures, Java methods,
   JavaScript arrow functions, complex ORM syntax, framework middleware, dynamic
