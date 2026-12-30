@@ -100,7 +100,9 @@ def parser_revision(language: str) -> str:
         pack = importlib.metadata.version("tree-sitter-language-pack")
     except importlib.metadata.PackageNotFoundError:
         pack = "absent"
-    return f"jxpi-6;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
+    # jxpi-7: D3 Python attribute constants (self.UPPER in __init__
+    # emits kind field); the bump forces one reparse of existing indexes.
+    return f"jxpi-7;python-{sys.version_info.major}.{sys.version_info.minor};treesitter-{pack}"
 
 
 def _name(node: ast.AST) -> str:
@@ -127,11 +129,39 @@ def _constant_names(target: ast.AST) -> list[tuple[str, int]]:
     return names
 
 
+def _attribute_field_names(target: ast.AST) -> list[tuple[str, int]]:
+    # D3: (attr, col_offset) per direct ``self.UPPER`` attribute target,
+    # recursing tuple/list/starred unpacking exactly like
+    # _constant_names. UPPER is the constant model's str.isupper() test.
+    # Only a direct Name receiver qualifies: cls/obj/C/self.inner chains
+    # never match here (the caller additionally gates on __init__).
+    names: list[tuple[str, int]] = []
+    stack: list[ast.AST] = [target]
+    while stack:
+        cur = stack.pop()
+        if (
+            isinstance(cur, ast.Attribute)
+            and isinstance(cur.value, ast.Name)
+            and cur.value.id == "self"
+            and cur.attr.isupper()
+        ):
+            names.append((cur.attr, cur.col_offset))
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(reversed(cur.elts))
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+    return names
+
+
 class PythonVisitor(ast.NodeVisitor):
     def __init__(self, result: Parsed):
         self.result = result
         self.scope: list[str] = []
         self.kinds: list[str] = []
+        # First positional parameter name per scope level (None for
+        # classes / parameterless functions); D3 gates on it so a stray
+        # ``self`` that is not the receiver never emits a field.
+        self.first_args: list[str | None] = []
 
     def definition(self, node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         kind = (
@@ -285,9 +315,15 @@ class PythonVisitor(ast.NodeVisitor):
                 )
         self.scope.append(node.name)
         self.kinds.append(kind)
+        if kind == "class":
+            self.first_args.append(None)
+        else:
+            positional = [*node.args.posonlyargs, *node.args.args]
+            self.first_args.append(positional[0].arg if positional else None)
         self.generic_visit(node)
         self.scope.pop()
         self.kinds.pop()
+        self.first_args.pop()
 
     visit_ClassDef = definition
     visit_FunctionDef = definition
@@ -344,6 +380,31 @@ class PythonVisitor(ast.NodeVisitor):
             )
         self.generic_visit(node)
 
+    def _in_init(self) -> bool:
+        # D3 gate: directly inside a class body's __init__ whose first
+        # positional parameter is named self. Nested functions/classes
+        # push their own scope level, so their bodies never qualify for
+        # the enclosing class; control flow pushes nothing and qualifies.
+        return (
+            len(self.scope) >= 2
+            and self.kinds[-1] == "method"
+            and self.kinds[-2] == "class"
+            and self.scope[-1] == "__init__"
+            and self.first_args[-1] == "self"
+        )
+
+    def _emit_field(self, name: str, column: int, node: ast.Assign | ast.AnnAssign) -> None:
+        self.result.symbols.append(
+            symbol(
+                name,
+                _cap_qualified_name(".".join([*self.scope[:-1], name])),
+                "field",
+                node.lineno,
+                node.end_lineno or node.lineno,
+                start_column=column,
+            )
+        )
+
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             # Run-008 B12 (H12): module-scope __all__ is a constant;
@@ -359,17 +420,27 @@ class PythonVisitor(ast.NodeVisitor):
                         start_column=target.col_offset,
                     )
                 )
-            for name, column in _constant_names(target):
-                self.result.symbols.append(
-                    symbol(
-                        name,
-                        _cap_qualified_name(".".join([*self.scope, name])),
-                        "constant",
-                        node.lineno,
-                        node.end_lineno or node.lineno,
-                        start_column=column,
-                    )
+            # D3: self.UPPER targets in __init__ emit kind field beside
+            # any Name constants in the same target, in column order.
+            emissions = [(column, name, "constant") for name, column in _constant_names(target)]
+            if self._in_init():
+                emissions.extend(
+                    (column, name, "field") for name, column in _attribute_field_names(target)
                 )
+            for column, name, kind in sorted(emissions):
+                if kind == "field":
+                    self._emit_field(name, column, node)
+                else:
+                    self.result.symbols.append(
+                        symbol(
+                            name,
+                            _cap_qualified_name(".".join([*self.scope, name])),
+                            "constant",
+                            node.lineno,
+                            node.end_lineno or node.lineno,
+                            start_column=column,
+                        )
+                    )
             if (
                 isinstance(target, ast.Name)
                 and target.id == "__all__"
@@ -384,6 +455,11 @@ class PythonVisitor(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         target = node.target
+        # D3: annotated self.UPPER in __init__ emits a field with or
+        # without a value, mirroring bare Name annotations (B2).
+        if self._in_init():
+            for name, column in _attribute_field_names(target):
+                self._emit_field(name, column, node)
         if isinstance(target, ast.Name) and (
             target.id.isupper() or (not self.scope and target.id == "__all__")
         ):

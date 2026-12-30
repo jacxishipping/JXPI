@@ -91,12 +91,13 @@ def _stored_kinds(db, repository_id, path, qualified):
 # ---------------------------------------------------------------------------
 
 
-def test_parser_revision_is_jxpi6():
-    # B15 bumped to jxpi-5 in run-008; schema v3 (run-009) bumps to jxpi-6.
+def test_parser_revision_is_jxpi7():
+    # B15 bumped to jxpi-5 in run-008; schema v3 (run-009) to jxpi-6;
+    # D3 attribute constants bump to jxpi-7.
     from jxpi.parsers import parser_revision
 
     revision = parser_revision("cpp")
-    assert revision.startswith("jxpi-6;"), revision
+    assert revision.startswith("jxpi-7;"), revision
 
 
 # ---------------------------------------------------------------------------

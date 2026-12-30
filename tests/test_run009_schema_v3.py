@@ -125,9 +125,12 @@ def _downgrade_to_v2(path):
         if has_column:
             raw.execute("UPDATE symbol_locations SET column_number=0")
         raw.execute("DELETE FROM schema_migrations WHERE version=3")
-        # A genuine v2 database was scanned by jxpi-5 code; the jxpi-6
+        # A genuine v2 database was scanned by jxpi-5 code; the current
         # revision bump is what forces the recovery rescan to reparse.
-        raw.execute("UPDATE files SET parser_version=replace(parser_version,'jxpi-6','jxpi-5')")
+        raw.execute(
+            "UPDATE files SET parser_version="
+            "replace(replace(parser_version,'jxpi-7','jxpi-5'),'jxpi-6','jxpi-5')"
+        )
         raw.execute("PRAGMA user_version=2")
         raw.commit()
         assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -251,10 +254,10 @@ def _reshape_symbols(path, start_column_decl, unique_clause, *, symbols_name_uni
 # ---------------------------------------------------------------- revision
 
 
-def test_parser_revision_is_jxpi6():
+def test_parser_revision_is_jxpi7():
     revision = parser_revision("cpp")
-    assert revision.startswith("jxpi-6;"), revision
-    assert "jxpi-5" not in revision
+    assert revision.startswith("jxpi-7;"), revision
+    assert "jxpi-6" not in revision
 
 
 def test_schema_version_is_3(db):
@@ -625,7 +628,7 @@ def test_same_line_overloads_stored_cpp_go_python(db, sandbox):
 
 
 def test_rescan_after_migration_recovers_lost_overloads(db, sandbox):
-    """Populated v2 DB -> migrate -> jxpi-6 rescan stores both overloads."""
+    """Populated v2 DB -> migrate -> current-revision rescan stores both overloads."""
     root, repository = _populated_v2(db, sandbox)
     v2_qualified = [
         row[0] for row in _raw(db.path, "SELECT qualified_name FROM symbols ORDER BY id")
@@ -638,7 +641,7 @@ def test_rescan_after_migration_recovers_lost_overloads(db, sandbox):
     assert migrated.rows("PRAGMA user_version")[0]["user_version"] == 3
     result = Indexer(migrated).scan(repository["id"], embeddings=False)
     assert result["errors"] == 0, result
-    assert result["changed"] >= 3, "jxpi-6 revision bump must force reparse"
+    assert result["changed"] >= 3, "revision bump must force reparse"
 
     rows = migrated.rows(
         "SELECT f.path,s.qualified_name,s.start_line,s.start_column FROM symbols s "
