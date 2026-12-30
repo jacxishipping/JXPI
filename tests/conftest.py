@@ -12,6 +12,21 @@ from jxpi.db import Database
 from jxpi.registry import Registry
 
 
+def pytest_runtest_logreport(report):
+    """Surface failures as GitHub Actions annotations.
+
+    Job logs require repository admin access; annotations are visible
+    on the check run itself, so a red leg names its failing tests
+    without log access. No-op outside GitHub Actions.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not report.failed:
+        return
+    detail = str(report.longrepr) if report.longrepr else ""
+    message = f"{report.nodeid}\n{detail[-1500:]}"
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error title=pytest failure::{escaped}", flush=True)
+
+
 @pytest.fixture
 def sandbox():
     # All intelligence artifacts live outside the repository, including test data.

@@ -48,3 +48,29 @@ def test_local_app_data_empty_value_falls_back():
     assert base == PureWindowsPath(r"C:\Users\dev") / "AppData/Local"
     base = _local_app_data_base(None, PureWindowsPath(r"C:\Users\dev"))
     assert base == PureWindowsPath(r"C:\Users\dev") / "AppData/Local"
+
+
+def test_reparse_link_tag_detected():
+    from jxpi.security import _is_link_reparse
+
+    for tag in (0xA000000C, 0xA0000003):  # symlink, mount point/junction
+        stat = SimpleNamespace(st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT, st_reparse_tag=tag)
+        assert _is_link_reparse(stat) is True
+
+
+def test_reparse_non_link_tag_not_a_link():
+    from jxpi.security import _is_link_reparse
+
+    # OneDrive Files On-Demand placeholder tag: reparse point, not a link.
+    stat = SimpleNamespace(
+        st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT, st_reparse_tag=0x9000601A
+    )
+    assert _is_link_reparse(stat) is False
+
+
+def test_reparse_without_tag_falls_back_to_attribute():
+    from jxpi.security import _is_link_reparse
+
+    stat = SimpleNamespace(st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT)
+    assert _is_link_reparse(stat) is True
+    assert _is_link_reparse(SimpleNamespace(st_file_attributes=0x10)) is False

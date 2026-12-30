@@ -475,6 +475,27 @@ def _has_reparse_point(stat_result) -> bool:
     return bool(getattr(stat_result, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+# Reparse tags that are links: IO_REPARSE_TAG_SYMLINK and
+# IO_REPARSE_TAG_MOUNT_POINT (junctions). Other reparse points (e.g.
+# OneDrive Files On-Demand placeholders) are regular files and must not
+# be skipped or rejected as links.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def _is_link_reparse(stat_result) -> bool:
+    """True when a Windows stat result is a symlink/junction reparse point.
+
+    When the reparse tag is available it decides; without it, fall back
+    to the reparse-point attribute alone (conservative rejection).
+    """
+    if not _has_reparse_point(stat_result):
+        return False
+    tag = getattr(stat_result, "st_reparse_tag", None)
+    if tag is None:
+        return True
+    return tag in _LINK_REPARSE_TAGS
+
+
 def is_link(path: Path) -> bool:
     if path.is_symlink():
         return True
@@ -482,11 +503,12 @@ def is_link(path: Path) -> bool:
     if is_junction is not None:
         return bool(is_junction())
     # Python 3.11 has no Path.is_junction (added 3.12); on Windows fall
-    # back to the reparse-point file attribute so junctions are still
-    # rejected on the declared floor instead of silently allowed.
+    # back to the reparse tag so junctions are still rejected on the
+    # declared floor instead of silently allowed, without treating
+    # non-link reparse points (OneDrive placeholders) as links.
     if os.name == "nt":
         try:
-            return _has_reparse_point(path.lstat())
+            return _is_link_reparse(path.lstat())
         except OSError:
             return False
     return False
