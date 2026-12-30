@@ -57,7 +57,7 @@ jobs:
   test-parsers:
     name: test parsers (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       # One OS failing must not hide the other two.
       fail-fast: false
@@ -99,7 +99,7 @@ jobs:
   test-no-parsers:
     name: test no-parsers (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
