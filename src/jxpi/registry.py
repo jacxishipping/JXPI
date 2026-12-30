@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 from .db import Database
-from .security import EXCLUDED_DIRS, SafetyError, no_links, read_source, validate_storage
+from .security import EXCLUDED_DIRS, SafetyError, is_link, no_links, read_source, validate_storage
 
 LANGUAGES = {
     ".py": "python",
@@ -434,11 +434,7 @@ class Registry:
             depth = len(current.relative_to(directory).parts)
             dirs[:] = (
                 sorted(
-                    d
-                    for d in dirs
-                    if d.lower() not in EXCLUDED_DIRS
-                    and not (current / d).is_symlink()
-                    and not getattr(current / d, "is_junction", lambda: False)()
+                    d for d in dirs if d.lower() not in EXCLUDED_DIRS and not is_link(current / d)
                 )
                 if depth < max_depth
                 else []

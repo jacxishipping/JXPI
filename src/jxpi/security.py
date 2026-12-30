@@ -467,8 +467,29 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _has_reparse_point(stat_result) -> bool:
+    """True when a Windows stat result carries the reparse-point attribute."""
+    return bool(getattr(stat_result, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def is_link(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None:
+        return bool(is_junction())
+    # Python 3.11 has no Path.is_junction (added 3.12); on Windows fall
+    # back to the reparse-point file attribute so junctions are still
+    # rejected on the declared floor instead of silently allowed.
+    if os.name == "nt":
+        try:
+            return _has_reparse_point(path.lstat())
+        except OSError:
+            return False
+    return False
 
 
 def no_links(path: Path) -> Path:
