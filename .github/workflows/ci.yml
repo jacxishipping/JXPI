@@ -1,0 +1,125 @@
+# JXPI cross-platform CI.
+#
+# Windows and macOS are UNVERIFIED until this workflow has actually run
+# green on GitHub-hosted runners; a green Linux leg proves nothing about
+# the msvcrt locking branch, LOCALAPPDATA home resolution, junction
+# handling, or the PowerShell installer.
+#
+# Two install configurations are exercised because both are supported:
+#   * parsers + test extras  -> full suite (tree-sitter tests run)
+#   * test extra only        -> degraded suite (tree-sitter tests skip;
+#                               pytest -ra in pyproject addopts lists
+#                               every skip reason, so a skip is never
+#                               silent)
+# Guard steps assert the parsers extra is really present/absent in each
+# leg, so a broken wheel on one OS cannot turn the full suite into a
+# quietly-skipped suite and still report green.
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # Ruff is configured in pyproject.toml ([tool.ruff]) but is not a
+      # declared dependency or extra, so CI installs it explicitly.
+      # Pinned: ruff is pre-1.0 and rule behaviour changes between
+      # releases; bump deliberately, not by surprise.
+      - name: Install ruff (not a declared dependency)
+        run: python -m pip install "ruff==0.17.8"
+      - name: Ruff check
+        run: ruff check .
+
+  test-parsers:
+    name: test parsers (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # One OS failing must not hide the other two.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # requires-python >=3.11: test the declared floor and a current
+        # stable. 3.14+ is not claimed until it is added here.
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install JXPI with parsers and test extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[parsers,test]"
+      - name: Guard - parsers extra is really installed
+        run: python -c "import tree_sitter, tree_sitter_language_pack; print('parsers extra present')"
+      # Parse-check only: executing Install-JXPI.ps1 would write user
+      # config/storage, which CI must not do. A parse error is the
+      # failure mode a syntax regression would introduce.
+      - name: Parse-check Install-JXPI.ps1 (Windows only)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/Install-JXPI.ps1).Path, [ref]$null, [ref]$parseErrors)
+          if ($parseErrors) {
+            $parseErrors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+      - name: Run full test suite
+        run: python -m pytest
+
+  test-no-parsers:
+    name: test no-parsers (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # One Python version is enough here: the no-parsers behaviour
+        # difference is the missing extra, not the interpreter, and the
+        # floor is already covered by the parsers matrix.
+        python-version: ["3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install JXPI with test extra only (no parsers)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+      - name: Guard - parsers extra is really absent
+        run: python -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('tree_sitter_language_pack') else 0)"
+      - name: Run test suite without parsers (skips listed via -ra)
+        run: python -m pytest
