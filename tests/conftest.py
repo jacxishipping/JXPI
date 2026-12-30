@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -11,6 +12,15 @@ from jxpi.config import Settings
 from jxpi.db import Database
 from jxpi.registry import Registry
 
+_CI_COUNTS = {"passed": 0, "failed": 0, "skipped": 0, "collect_failed": 0}
+
+
+def _annotate(level, title, message):
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level} title={title}::{escaped}", flush=True)
+
 
 def pytest_runtest_logreport(report):
     """Surface failures as GitHub Actions annotations.
@@ -19,12 +29,44 @@ def pytest_runtest_logreport(report):
     on the check run itself, so a red leg names its failing tests
     without log access. No-op outside GitHub Actions.
     """
-    if os.environ.get("GITHUB_ACTIONS") != "true" or not report.failed:
+    if report.when == "call" or report.failed:
+        if report.passed:
+            _CI_COUNTS["passed"] += 1
+        elif report.failed:
+            _CI_COUNTS["failed"] += 1
+        elif report.skipped:
+            _CI_COUNTS["skipped"] += 1
+    if not report.failed:
         return
     detail = str(report.longrepr) if report.longrepr else ""
-    message = f"{report.nodeid}\n{detail[-1500:]}"
-    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    print(f"::error title=pytest failure::{escaped}", flush=True)
+    _annotate("error", "pytest failure", f"{report.nodeid} [{report.when}]\n{detail[-1500:]}")
+
+
+def pytest_collectreport(report):
+    """Annotate collection errors (import errors name themselves)."""
+    if report.failed:
+        _CI_COUNTS["collect_failed"] += 1
+        detail = str(report.longrepr) if report.longrepr else ""
+        _annotate("error", "pytest collection failure", f"{report.nodeid}\n{detail[-1500:]}")
+
+
+def pytest_internalerror(excrepr):
+    _annotate("error", "pytest internal error", str(excrepr)[-1500:])
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Always annotate the session outcome.
+
+    A leg that fails with no failure annotations then proves the
+    failure was outside pytest reports (install/guard step, crash
+    before session finish, or kill), while this notice distinguishes
+    a completed session with counts from one that never finished.
+    """
+    _annotate(
+        "error" if exitstatus else "notice",
+        "pytest session finish",
+        f"exitstatus={exitstatus} counts={_CI_COUNTS}",
+    )
 
 
 @pytest.fixture
@@ -46,7 +88,13 @@ def sandbox():
             os.chmod(path, 0o666)
             func(path)
 
-        shutil.rmtree(directory, onexc=remove_readonly)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(directory, onexc=remove_readonly)
+        else:  # onexc added in 3.12; onerror passes exc_info tuple
+            shutil.rmtree(
+                directory,
+                onerror=lambda func, path, exc_info: remove_readonly(func, path, exc_info[1]),
+            )
 
 
 @pytest.fixture
