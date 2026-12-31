@@ -39,13 +39,16 @@ def pytest_runtest_logreport(report):
     on the check run itself, so a red leg names its failing tests
     without log access. No-op outside GitHub Actions.
     """
-    if report.when == "call" or report.failed:
+    # Skips from skipif/importorskip report in the setup phase, not
+    # call; counting only call-phase reports made Windows legs look
+    # like they collected 6 fewer tests (the 6 POSIX-only skipifs).
+    if report.skipped and report.when in ("setup", "call"):
+        _CI_COUNTS["skipped"] += 1
+    elif report.when == "call" or report.failed:
         if report.passed:
             _CI_COUNTS["passed"] += 1
         elif report.failed:
             _CI_COUNTS["failed"] += 1
-        elif report.skipped:
-            _CI_COUNTS["skipped"] += 1
     if not report.failed:
         return
     detail = str(report.longrepr) if report.longrepr else ""

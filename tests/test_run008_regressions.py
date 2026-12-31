@@ -1508,12 +1508,24 @@ def test_loop2_scan_workers_capped_by_cpu_budget(sandbox, monkeypatch):
     root.mkdir()
     (root / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
 
-    def scan_with(quota, affinity, configured):
+    real_effective = indexer_module._effective_workers
+
+    def scan_with(quota, affinity, configured, platform="linux"):
         monkeypatch.setattr(indexer_module, "_cgroup_cpu_quota", lambda: quota)
         monkeypatch.setattr(indexer_module, "_affinity_count", lambda: affinity)
+        # Pin the platform the budget logic sees: undetectable quota
+        # means "container quota invisible" only on Linux; off Linux
+        # there is no cgroup and affinity is the budget. Without
+        # pinning, this test asserted Linux semantics on every OS
+        # and failed on macOS/Windows CI (run 4).
+        monkeypatch.setattr(
+            indexer_module,
+            "_effective_workers",
+            lambda cfg, q, aff, _platform: real_effective(cfg, q, aff, platform),
+        )
         db = Database(
             Settings(
-                storage_dir=sandbox / f"budget-{quota}-{affinity}-{configured}",
+                storage_dir=sandbox / f"budget-{quota}-{affinity}-{configured}-{platform}",
                 workers=configured,
             )
         )
@@ -1524,7 +1536,11 @@ def test_loop2_scan_workers_capped_by_cpu_budget(sandbox, monkeypatch):
         return result["workers"], json.loads(details["details"])["workers"]
 
     assert scan_with(1.5, 4, 4) == (1, 1)
-    assert scan_with(None, 4, 4) == (1, 1)
+    # Undetectable quota: Linux falls back to 1 (invisible container
+    # quota); macOS/Windows cap at affinity instead.
+    assert scan_with(None, 4, 4, "linux") == (1, 1)
+    assert scan_with(None, 4, 4, "darwin") == (4, 4)
+    assert scan_with(None, 2, 4, "win32") == (2, 2)
     assert scan_with(float("inf"), 4, 4) == (4, 4)
     assert scan_with(4.0, 8, 2) == (2, 2)
 
