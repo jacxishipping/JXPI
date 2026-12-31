@@ -95,11 +95,18 @@ jobs:
           }
       - name: Run full test suite
         run: python -m pytest
+      - name: Upload pytest failures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-failures-${{ matrix.os }}-py${{ matrix.python-version }}-parsers
+          path: ci-failures.txt
+          if-no-files-found: ignore
 
   test-no-parsers:
     name: test no-parsers (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -123,3 +130,10 @@ jobs:
         run: python -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('tree_sitter_language_pack') else 0)"
       - name: Run test suite without parsers (skips listed via -ra)
         run: python -m pytest
+      - name: Upload pytest failures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-failures-${{ matrix.os }}-py${{ matrix.python-version }}-no-parsers
+          path: ci-failures.txt
+          if-no-files-found: ignore
