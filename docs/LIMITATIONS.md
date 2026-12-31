@@ -48,3 +48,10 @@
   skill/config writes are blocked. Optional Typer/Watchdog/Tree-sitter/neural paths
   require validation after their real dependencies become available. Unix behavior
   is implemented but was not executed on a Unix host in this Windows session.
+- Cross-platform CI (`.github/workflows/ci.yml`) runs the full and
+  no-parsers suites on Linux, Windows, and macOS (Python 3.11/3.13).
+  Windows/macOS support is unverified until that workflow has run green
+  on GitHub; Python 3.14+ and watcher signal handling remain
+  unverified/untested. Junction rejection on Python 3.11 uses a
+  reparse-point fallback (no `Path.is_junction` before 3.12); its real
+  Windows behaviour is likewise CI-verified only.

@@ -51,7 +51,13 @@ def watch(db: Database, *, stop: threading.Event | None = None, poll_only: bool 
                     try:
                         relative = Path(raw_path).relative_to(root)
                     except ValueError:
-                        continue
+                        # Backends may report alternate forms of the same
+                        # path (/var vs /private/var on macOS, 8.3 short
+                        # names on Windows); resolve before giving up.
+                        try:
+                            relative = Path(raw_path).resolve().relative_to(root.resolve())
+                        except (ValueError, OSError):
+                            continue
                     git_event = relative.as_posix() in {
                         ".git/HEAD",
                         ".git/index",

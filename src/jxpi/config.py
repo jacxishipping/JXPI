@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,13 +13,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from .security import no_links, validate_storage
 
 
+def _local_app_data_base(value: str | None, home: PureWindowsPath) -> PureWindowsPath:
+    # Mirror the XDG branch: a relative LOCALAPPDATA is ignored rather
+    # than yielding a CWD-dependent home. Windows always sets it
+    # absolute; anything else is a broken environment.
+    if value and PureWindowsPath(value).is_absolute():
+        return PureWindowsPath(value)
+    return home / "AppData/Local"
+
+
 def default_home() -> Path:
     if os.environ.get("JXPI_HOME"):
         return Path(os.environ["JXPI_HOME"]).expanduser().absolute()
     if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        base = Path(local_app_data) if local_app_data else Path.home() / "AppData/Local"
-        return base / "JXPI"
+        base = _local_app_data_base(os.environ.get("LOCALAPPDATA"), PureWindowsPath(Path.home()))
+        return Path(base) / "JXPI"
     # XDG Base Directory spec: relative XDG_DATA_HOME values are ignored.
     # An empty or relative value therefore falls back to ~/.local/share
     # instead of yielding a CWD-dependent relative home.

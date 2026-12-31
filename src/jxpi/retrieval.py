@@ -257,7 +257,7 @@ class Retrieval:
             clauses.append("d.kind='documentation'")
         score_sql = (
             "SELECT rowid AS id FROM chunks_fts WHERE chunks_fts MATCH ? "
-            "ORDER BY bm25(chunks_fts) LIMIT ?"
+            "ORDER BY bm25(chunks_fts), rowid LIMIT ?"
         )
         if not clauses:
             rows = self.db.rows(score_sql, (expression, candidate_limit))
@@ -291,7 +291,7 @@ class Retrieval:
         for clause in clauses:
             sql += " AND " + clause
         args.extend(filter_args)
-        sql += " ORDER BY relevance LIMIT ?"
+        sql += " ORDER BY relevance, c.id LIMIT ?"
         args.append(candidate_limit)
         return [row["id"] for row in self.db.rows(sql, tuple(args))]
 
