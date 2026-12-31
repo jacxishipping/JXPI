@@ -13,13 +13,23 @@ from jxpi.db import Database
 from jxpi.registry import Registry
 
 _CI_COUNTS = {"passed": 0, "failed": 0, "skipped": 0, "collect_failed": 0}
+_CI_FAILURES = []
+# GitHub surfaces at most ~10 annotations per level per step; annotate
+# the first failures individually and summarize the rest in one more.
+_CI_ANNOTATE_LIMIT = 9
 
 
 def _annotate(level, title, message):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
     escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    print(f"::{level} title={title}::{escaped}", flush=True)
+    # Workflow commands are only parsed at the start of a log line.
+    # Plain print() here is swallowed by pytest capture during the
+    # call phase and lands mid-line after progress dots at session
+    # finish (run 3: zero annotations surfaced). Write to the real
+    # stdout with a leading newline so the command starts a line.
+    sys.__stdout__.write(f"\n::{level} title={title}::{escaped}\n")
+    sys.__stdout__.flush()
 
 
 def pytest_runtest_logreport(report):
@@ -39,7 +49,9 @@ def pytest_runtest_logreport(report):
     if not report.failed:
         return
     detail = str(report.longrepr) if report.longrepr else ""
-    _annotate("error", "pytest failure", f"{report.nodeid} [{report.when}]\n{detail[-1500:]}")
+    _CI_FAILURES.append(f"{report.nodeid} [{report.when}]\n{detail[-1500:]}")
+    if len(_CI_FAILURES) <= _CI_ANNOTATE_LIMIT:
+        _annotate("error", "pytest failure", _CI_FAILURES[-1])
 
 
 def pytest_collectreport(report):
@@ -62,11 +74,32 @@ def pytest_sessionfinish(session, exitstatus):
     before session finish, or kill), while this notice distinguishes
     a completed session with counts from one that never finished.
     """
+    if len(_CI_FAILURES) > _CI_ANNOTATE_LIMIT:
+        _annotate(
+            "error",
+            "pytest failures (continued)",
+            f"{len(_CI_FAILURES) - _CI_ANNOTATE_LIMIT} more failures; "
+            f"nodeids: {'; '.join(f.splitlines()[0] for f in _CI_FAILURES[_CI_ANNOTATE_LIMIT:])}"[
+                :3000
+            ],
+        )
     _annotate(
         "error" if exitstatus else "notice",
         "pytest session finish",
         f"exitstatus={exitstatus} counts={_CI_COUNTS}",
     )
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Redundant route: full failure list in a file the workflow can
+        # upload as an artifact (needs ci.yml upload step, web-UI edit)
+        # and in the step summary for humans viewing the run page.
+        summary = (
+            f"exitstatus={exitstatus} counts={_CI_COUNTS}\n\n" + "\n\n".join(_CI_FAILURES) + "\n"
+        )
+        Path("ci-failures.txt").write_text(summary, encoding="utf-8")
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary:
+            with open(step_summary, "a", encoding="utf-8") as handle:
+                handle.write("## pytest failures\n\n```\n" + summary + "```\n")
 
 
 @pytest.fixture

@@ -96,7 +96,7 @@ def _fts_reference_ids(
         args.append(path)
     if documentation:
         sql += " AND d.kind='documentation'"
-    sql += " ORDER BY relevance LIMIT ?"
+    sql += " ORDER BY relevance, c.id LIMIT ?"
     args.append(candidate_limit)
     return [row["id"] for row in db.rows(sql, tuple(args))]
 

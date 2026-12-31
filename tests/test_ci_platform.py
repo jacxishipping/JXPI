@@ -74,3 +74,19 @@ def test_reparse_without_tag_falls_back_to_attribute():
     stat = SimpleNamespace(st_file_attributes=FILE_ATTRIBUTE_REPARSE_POINT)
     assert _is_link_reparse(stat) is True
     assert _is_link_reparse(SimpleNamespace(st_file_attributes=0x10)) is False
+
+
+def test_annotation_starts_at_line_beginning(monkeypatch):
+    """Workflow commands parse only at line start (run 3: mid-line, lost)."""
+    import io
+    import sys
+
+    import conftest
+
+    buffer = io.StringIO()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(sys, "__stdout__", buffer)
+    conftest._annotate("error", "pytest failure", "tests/x.py::test_y\nboom")
+    output = buffer.getvalue()
+    assert output.startswith("\n::error title=pytest failure::")
+    assert "test_y%0Aboom" in output

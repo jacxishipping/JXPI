@@ -128,7 +128,7 @@ def security_check(db: Database) -> dict:
             for connection in candidate.net_connections(kind="inet"):
                 if connection.status == psutil.CONN_LISTEN:
                     listeners.append({"pid": candidate.pid, "address": str(connection.laddr)})
-    except (ImportError, OSError) as exc:
+    except Exception as exc:  # psutil.AccessDenied/NoSuchProcess are not OSError
         listener_error = type(exc).__name__
     checks.append(
         {

@@ -56,7 +56,7 @@ def _scan_files(db, sandbox, files, name="repo"):
 
 
 def _counts(path):
-    raw = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    raw = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
     try:
         tables = [
             row[0]
